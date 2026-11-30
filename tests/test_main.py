@@ -916,6 +916,9 @@ class ManualMediaTests(unittest.IsolatedAsyncioTestCase):
 
         plugin._client = SimpleNamespace(
             active_typhoon_issued_at=AsyncMock(return_value=None),
+            latest_tsunami_report=AsyncMock(
+                side_effect=main.CWAClientError("查詢失敗。")
+            ),
             fetch_api_alerts=AsyncMock(),
             download_official_media=AsyncMock(side_effect=download),
         )
@@ -942,6 +945,7 @@ class ManualMediaTests(unittest.IsolatedAsyncioTestCase):
         parts = context.sent[1][1].parts
         self.assertEqual([kind for kind, _ in parts], ["text", "image", "image"])
         self.assertIn("略過警報單與動態圖", parts[0][1])
+        self.assertIn("無法查詢海嘯圖資", parts[0][1])
         self.assertEqual(event.sent, [])
         self.assertEqual(len(plugin._delivery_status), 4)
         self.assertFalse(plugin._seen_events)
@@ -984,6 +988,7 @@ class ManualMediaTests(unittest.IsolatedAsyncioTestCase):
 
         plugin._client = SimpleNamespace(
             active_typhoon_issued_at=AsyncMock(return_value=local),
+            latest_tsunami_report=AsyncMock(return_value="11500802"),
             fetch_api_alerts=AsyncMock(return_value=(latest, older)),
             download_official_media=AsyncMock(side_effect=download),
         )
@@ -1008,12 +1013,71 @@ class ManualMediaTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(latest.shakemap_image, downloaded)
         self.assertIn(main.TYPHOON_BULLETIN_URL, downloaded)
         self.assertIn(main.STATIC_MEDIA["typhoon_track"], downloaded)
+        self.assertTrue(
+            set(main.tsunami_media_urls("11500802").values()) <= set(downloaded)
+        )
         self.assertEqual(len(context.sent), 1)
         parts = context.sent[0][1].parts
         self.assertGreater(len(parts), 1)
         self.assertIn(main.STATIC_MEDIA["typhoon_pdf"], parts[0][1])
         self.assertIn("圖資目前無法下載", parts[0][1])
         self.assertEqual(event.sent, [])
+
+    async def test_manual_sections_send_only_requested_images_in_one_message(
+        self,
+    ) -> None:
+        context = StubContext()
+        context.platforms["qq"] = StubPlatform("aiocqhttp")
+        plugin = main.CWAAlertPlugin(context)
+        target = "qq:group:100"
+        plugin._groups = [{"target_umo": target}]
+        satellite_url = (
+            "https://www.cwa.gov.tw/Data/satellite/LCC_IR1_CR_1000/"
+            "LCC_IR1_CR_1000-2026-11-30-12-20.jpg"
+        )
+
+        async def download(url: str, directory: Path, name: str, **kwargs: Any) -> Path:
+            path = directory / (name + Path(url).suffix)
+            path.write_bytes(b"fixture")
+            return path
+
+        plugin._client = SimpleNamespace(
+            active_typhoon_issued_at=AsyncMock(),
+            latest_tsunami_report=AsyncMock(return_value="11500802"),
+            latest_satellite_image=AsyncMock(
+                return_value=(satellite_url, datetime(2026, 11, 30, 12, 20))
+            ),
+            fetch_api_alerts=AsyncMock(),
+            download_official_media=AsyncMock(side_effect=download),
+        )
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(plugin, "_temp_directory", return_value=Path(temp_dir)),
+        ):
+            await plugin.cwa_media(StubEvent(target), "海嘯")
+            await plugin.cwa_media(StubEvent(target), "觀測")
+            self.assertFalse(list(Path(temp_dir).iterdir()))
+
+        plugin._client.fetch_api_alerts.assert_not_awaited()
+        plugin._client.active_typhoon_issued_at.assert_not_awaited()
+        self.assertEqual([umo for umo, _ in context.sent], [target, target])
+        self.assertEqual(
+            [
+                call.args[0]
+                for call in plugin._client.download_official_media.await_args_list
+            ],
+            [
+                *main.tsunami_media_urls("11500802").values(),
+                main.STATIC_MEDIA["radar_composite"],
+                satellite_url,
+            ],
+        )
+        for _, message in context.sent:
+            self.assertEqual(
+                [kind for kind, _ in message.parts], ["text", "image", "image"]
+            )
+        self.assertIn("海嘯歷史報文：115008 第 2 報", context.sent[0][1].parts[0][1])
+        self.assertIn("2026/11/30 12:20", context.sent[1][1].parts[0][1])
 
     async def test_rejects_private_and_unregistered_groups(self) -> None:
         plugin = main.CWAAlertPlugin(StubContext())
@@ -1030,6 +1094,49 @@ class ManualMediaTests(unittest.IsolatedAsyncioTestCase):
 
 class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
     """Verify per-group opt-in and text-first fallbacks."""
+
+    async def test_tsunami_attaches_only_selected_same_report_image(self) -> None:
+        context = StubContext()
+        context.platforms["qq"] = StubPlatform("aiocqhttp")
+        plugin = main.CWAAlertPlugin(context)
+        selected, text_only = "qq:group:100", "qq:group:200"
+        plugin._settings["subscriptions"] = [
+            {
+                **_subscription(selected, "tsunami"),
+                "media_types": ["tsunami_bulletin"],
+            },
+            _subscription(text_only, "tsunami"),
+        ]
+
+        async def download(url: str, directory: Path, name: str, **kwargs: Any) -> Path:
+            self.assertIsNone(kwargs["modified_since"])
+            path = directory / (name + Path(url).suffix)
+            path.write_bytes(b"fixture")
+            return path
+
+        media = AsyncMock(side_effect=download)
+        plugin._client = SimpleNamespace(download_official_media=media)
+        event = replace(
+            _alert(category="tsunami", title="海嘯消息"),
+            tsunami_report="11500802",
+        )
+        unmatched = replace(event, title="另一份海嘯消息", tsunami_report="")
+        with (
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.object(plugin, "_temp_directory", return_value=Path(temp_dir)),
+        ):
+            await plugin._dispatch_alert_events([event, unmatched], baseline_only=False)
+            self.assertFalse(list(Path(temp_dir).iterdir()))
+
+        media.assert_awaited_once()
+        self.assertEqual(
+            media.await_args.args[0],
+            main.tsunami_media_urls("11500802")["tsunami_bulletin"],
+        )
+        self.assertEqual(
+            [(umo, len(message.parts)) for umo, message in context.sent],
+            [(text_only, 1), (selected, 1), (text_only, 1), (selected, 2)],
+        )
 
     async def test_rain_images_share_one_message_and_are_never_backfilled(self) -> None:
         context = StubContext()

@@ -48,11 +48,15 @@ RSS_WARNING_URL = "https://www.cwa.gov.tw/rss/Data/cwa_warning.xml"
 RSS_FORECAST_URL_TEMPLATE = "https://www.cwa.gov.tw/rss/forecast/{code}.xml"
 TYPHOON_BULLETIN_URL = "https://www.cwa.gov.tw/Data/typhoon/I10.png"
 TYPHOON_STATE_URL = "https://www.cwa.gov.tw/Data/js/typhoon/TY_WARN-Data.js"
+TSUNAMI_ARCHIVE_URL = "https://scweb.cwa.gov.tw/zh-tw/tsunami/data"
+SATELLITE_INDEX_URL = "https://www.cwa.gov.tw/Data/js/obs_img/Observe_sat.js"
+SATELLITE_IMAGE_PREFIX = "/Data/satellite/LCC_IR1_CR_1000/LCC_IR1_CR_1000-"
 STATIC_MEDIA = {
     "typhoon_track": "https://www.cwa.gov.tw/Data/typhoon/TY_WARN/B20.png",
     "typhoon_pdf": "https://www.cwa.gov.tw/Data/typhoon/TY_PDF.pdf",
     "rain_warning_map": "https://www.cwa.gov.tw/Data/warning/W26_C.png",
     "rain_forecast": "https://www.cwa.gov.tw/Data/fcst_img/QPF_ChFcstPrecip_12_12.png",
+    "radar_composite": "https://www.cwa.gov.tw/Data/radar/CV1_TW_1000.png",
 }
 MEDIA_TYPES = {
     ".png": "image/png",
@@ -125,6 +129,11 @@ _CITY_ALIASES.update({city: city for city in CITY_RSS_CODES})
 
 _XML_DECLARATION_PATTERN = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.I)
 _BULLETIN_PATTERN = re.compile(r"第\s*(\d+)\s*報")
+_TSUNAMI_ARCHIVE_LINK = re.compile(r"/zh-tw/tsunami/details\?fileString=([0-9]{8})")
+_SATELLITE_FIRST_FRAME = re.compile(
+    rb"""(?m)^\s*0\s*:\s*\{\s*["']img["']\s*:\s*["']LCC_IR1_CR_1000/"""
+    rb"""LCC_IR1_CR_1000-([0-9]{4}(?:-[0-9]{2}){4})\.jpg["']"""
+)
 _CANCELLATION_PATTERN = re.compile(
     r"(?:解除|取消|撤銷|終止|結束).{0,8}(?:警報|特報|資訊)|(?:警報|特報).{0,8}(?:解除|取消|結束)"
 )
@@ -264,6 +273,7 @@ class AlertEvent:
     is_cancellation: bool
     report_image: str = ""
     shakemap_image: str = ""
+    tsunami_report: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -479,10 +489,11 @@ def normalize_rss_alerts(items: Iterable[RSSItem]) -> tuple[AlertEvent, ...]:
     for item in items:
         combined = f"{item.title}\n{item.description}"
         bulletin_match = _BULLETIN_PATTERN.search(combined)
+        category = classify_alert(item.title, item.description)
         events.append(
             AlertEvent(
                 source="rss",
-                category=classify_alert(item.title, item.description),
+                category=category,
                 title=item.title,
                 description=item.description,
                 published_at=item.published_at,
@@ -493,9 +504,83 @@ def normalize_rss_alerts(items: Iterable[RSSItem]) -> tuple[AlertEvent, ...]:
                 official_id=item.guid or item.link,
                 bulletin_no=bulletin_match.group(1) if bulletin_match else "",
                 is_cancellation=bool(_CANCELLATION_PATTERN.search(combined)),
+                tsunami_report=tsunami_report_code(item.link, combined)
+                if category == CATEGORY_TSUNAMI
+                else "",
             )
         )
     return tuple(events)
+
+
+def tsunami_report_code(
+    link: str, text: str, *, number: str = "", bulletin: str = ""
+) -> str:
+    """Identify a specific CWA tsunami report without guessing the bulletin.
+
+    Args:
+        link: Official report link from the source.
+        text: Original report title and text.
+        number: Explicit tsunami event number from structured data.
+        bulletin: Explicit bulletin number from structured data.
+
+    Returns:
+        The eight-digit archive key, or an empty string if not identifiable.
+    """
+    archive_link = _TSUNAMI_ARCHIVE_LINK.fullmatch(
+        link.removeprefix("https://scweb.cwa.gov.tw")
+    )
+    if link.startswith("https://scweb.cwa.gov.tw/") and archive_link:
+        return archive_link[1]
+    legacy = re.fullmatch(
+        r"https://scweb\.cwa\.gov\.tw/webdata/OLDTSU/([0-9]{8})/Tsu\1\.htm",
+        link,
+        re.IGNORECASE,
+    )
+    if legacy:
+        return legacy[1]
+    explicit_number = re.search(r"海嘯編號\s*[:：]\s*([0-9]{6})(?![0-9])", text)
+    explicit_bulletin = re.search(r"報文編號\s*[:：]\s*第\s*([0-9]{1,2})\s*報", text)
+    number = number or (explicit_number[1] if explicit_number else "")
+    bulletin = bulletin or (explicit_bulletin[1] if explicit_bulletin else "")
+    if (
+        re.fullmatch(r"[0-9]{6}", number)
+        and re.fullmatch(r"[0-9]{1,2}", bulletin)
+        and int(bulletin) > 0
+    ):
+        return f"{number}{int(bulletin):02d}"
+    return ""
+
+
+def tsunami_media_urls(report: str) -> dict[str, str]:
+    """Return both image URLs for one identified report.
+
+    Args:
+        report: Eight-digit CWA tsunami archive key.
+
+    Returns:
+        Image URLs keyed by group media type, empty for an unknown report.
+    """
+    if not re.fullmatch(r"[0-9]{8}", report):
+        return {}
+    base = f"https://scweb.cwa.gov.tw/webdata/OLDTSU/{report}/Tsu{report}"
+    return {
+        "tsunami_bulletin": f"{base}Color.png",
+        "tsunami_earthquake": f"{base}EQ.jpg",
+    }
+
+
+class _TsunamiArchiveParser(HTMLParser):
+    """Collect report keys from links in the official archive."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.reports: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "a":
+            href = dict(attrs).get("href") or ""
+            if match := _TSUNAMI_ARCHIVE_LINK.fullmatch(href):
+                self.reports.add(match[1])
 
 
 _FORECAST_LABELS = (
@@ -885,6 +970,16 @@ def normalize_api_alerts(
                 if category
                 in {CATEGORY_SIGNIFICANT_EARTHQUAKE, CATEGORY_LOCAL_EARTHQUAKE}
                 else "",
+                tsunami_report=tsunami_report_code(
+                    link,
+                    combined,
+                    number=_find_first_value(record, ("TsunamiNo",)),
+                    bulletin=_find_first_value(
+                        record, ("BulletinNo", "BulletinNumber", "ReportNo")
+                    ),
+                )
+                if category == CATEGORY_TSUNAMI
+                else "",
             )
         )
     return tuple(events)
@@ -985,11 +1080,23 @@ def _validate_cwa_data_url(url: str, source_kind: str) -> str:
             parsed.path,
             re.IGNORECASE,
         )
+        tsunami_image = hostname == "scweb.cwa.gov.tw" and re.fullmatch(
+            r"/webdata/OLDTSU/([0-9]{8})/Tsu\1(?:Color\.png|EQ\.jpg)",
+            parsed.path,
+            re.IGNORECASE,
+        )
+        satellite_image = hostname == "www.cwa.gov.tw" and re.fullmatch(
+            rf"{re.escape(SATELLITE_IMAGE_PREFIX)}[0-9]{{4}}(?:-[0-9]{{2}}){{4}}\.jpg",
+            parsed.path,
+        )
         if (
-            canonical != TYPHOON_STATE_URL
+            canonical
+            not in {TYPHOON_STATE_URL, TSUNAMI_ARCHIVE_URL, SATELLITE_INDEX_URL}
             and canonical != TYPHOON_BULLETIN_URL
             and canonical not in STATIC_MEDIA.values()
             and not earthquake_image
+            and not tsunami_image
+            and not satellite_image
         ):
             raise CWASecurityError("官方圖資網址不在允許清單內。")
         netloc = hostname
@@ -1179,6 +1286,18 @@ class CWAClient:
                                 urljoin(current_url, location),
                                 source_kind,
                             )
+                            if source_kind == "media":
+                                initial_path = urlsplit(initial_url).path
+                                if initial_path.startswith(SATELLITE_IMAGE_PREFIX) or (
+                                    initial_path.lower().startswith("/webdata/oldtsu/")
+                                ):
+                                    if (
+                                        urlsplit(current_url).path.lower()
+                                        != initial_path.lower()
+                                    ):
+                                        raise CWASecurityError(
+                                            "官方圖資重新導向到不同報次或觀測時間。"
+                                        )
                             continue
                         if status >= 400:
                             if (status == 429 or status >= 500) and (
@@ -1395,6 +1514,58 @@ class CWAClient:
             return datetime.strptime(issued[1].decode("ascii"), "%Y%m%d%H%M")
         except ValueError as exc:
             raise CWAParseError("颱風警報狀態的發布時間無效。") from exc
+
+    async def latest_tsunami_report(self) -> str:
+        """Read the newest report key from the official archive.
+
+        Returns:
+            The eight-digit archive key.
+
+        Raises:
+            CWAClientError: The archive is unavailable or contains no report links.
+        """
+        data = await self._request_bytes(
+            TSUNAMI_ARCHIVE_URL,
+            source_kind="media",
+            source_label="中央氣象署海嘯資訊彙整",
+            limit=MAX_XML_BYTES,
+            accepted_types=("text/html",),
+            params={"_": str(int(datetime.now(timezone.utc).timestamp()))},
+        )
+        parser = _TsunamiArchiveParser()
+        parser.feed(data.decode("utf-8", errors="replace"))
+        parser.close()
+        if not parser.reports:
+            raise CWAParseError("海嘯資訊彙整目前沒有可辨識的報文。")
+        return max(parser.reports)
+
+    async def latest_satellite_image(self) -> tuple[str, datetime]:
+        """Read the latest Taiwan infrared frame without executing JavaScript.
+
+        Returns:
+            Official URL and Taiwan-local observation time.
+
+        Raises:
+            CWAClientError: The index is unavailable or has no valid frame.
+        """
+        data = await self._request_bytes(
+            SATELLITE_INDEX_URL,
+            source_kind="media",
+            source_label="中央氣象署衛星雲圖索引",
+            limit=MAX_XML_BYTES,
+            accepted_types=(
+                "application/javascript",
+                "text/javascript",
+                "application/x-javascript",
+            ),
+            params={"_": str(int(datetime.now(timezone.utc).timestamp()))},
+        )
+        frame = max(_SATELLITE_FIRST_FRAME.findall(data), default=b"").decode("ascii")
+        try:
+            observed_at = datetime.strptime(frame, "%Y-%m-%d-%H-%M")
+        except ValueError as exc:
+            raise CWAParseError("衛星雲圖索引目前沒有可辨識的觀測時間。") from exc
+        return f"https://www.cwa.gov.tw{SATELLITE_IMAGE_PREFIX}{frame}.jpg", observed_at
 
     async def download_official_media(
         self,

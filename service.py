@@ -63,8 +63,14 @@ MEDIA_LABELS = {
     "typhoon_pdf": "颱風輔助說明（PDF）",
     "earthquake_report": "地震報告圖（需 API）",
     "earthquake_shakemap": "地震震度圖（需 API）",
+    "tsunami_bulletin": "海嘯消息發布圖",
+    "tsunami_earthquake": "海嘯報文地震資訊圖",
     "rain_warning_map": "豪大雨特報區域圖",
     "rain_forecast": "12 小時定量降水預報圖",
+}
+MANUAL_MEDIA_LABELS = {
+    "radar_composite": "臺灣雷達合成圖",
+    "satellite_infrared": "臺灣紅外線衛星雲圖",
 }
 NATIONAL_ALERT_TYPES = frozenset(
     {"significant_earthquake", "local_earthquake", "tsunami", "typhoon"}
@@ -1218,7 +1224,7 @@ def delivery_key(event_fingerprint_value: str, target_umo: str, part: str) -> st
     Raises:
         ValidationError: The part is unsupported.
     """
-    if part not in {"text", "image", *MEDIA_LABELS}:
+    if part not in {"text", "image", *MEDIA_LABELS, *MANUAL_MEDIA_LABELS}:
         raise ValidationError("傳送內容類型無效。")
     target_digest = hashlib.sha256(str(target_umo).encode("utf-8")).hexdigest()[:16]
     return f"{event_fingerprint_value}:{target_digest}:{part}"

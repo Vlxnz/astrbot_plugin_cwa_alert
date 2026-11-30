@@ -47,6 +47,7 @@ jobs:
           top_level = "astrbot_plugin_cwa_alert"
           release_files = {
               Path(".gitignore"),
+              Path("CHANGELOG.md"),
               Path("LICENSE"),
               Path("README.md"),
               Path("__init__.py"),

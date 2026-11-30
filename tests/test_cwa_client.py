@@ -694,6 +694,45 @@ class APIAlertBatchTests(unittest.IsolatedAsyncioTestCase):
                 await client.fetch_api_alerts(selected)
 
 
+class TsunamiReportTests(unittest.TestCase):
+    def test_api_and_rss_extract_same_report_without_guessing(self) -> None:
+        records = {
+            "Tsunami": [
+                {"ReportType": "海嘯消息", "TsunamiNo": 115008, "ReportNo": 2},
+                {"ReportType": "海嘯消息", "TsunamiNo": 115008},
+            ],
+        }
+        api = cwa.normalize_api_alerts(
+            cwa.API_DATASETS["tsunami"], {"records": records}
+        )
+        self.assertEqual([event.tsunami_report for event in api], ["11500802", ""])
+        rss = cwa.normalize_rss_alerts(
+            [
+                cwa.RSSItem(
+                    "海嘯消息",
+                    "",
+                    "https://scweb.cwa.gov.tw/zh-tw/tsunami/details?fileString=11500802",
+                    "",
+                    "",
+                ),
+                cwa.RSSItem(
+                    "海嘯消息", "海嘯編號：115008\n報文編號：第2報", "", "", ""
+                ),
+                cwa.RSSItem("海嘯消息", "海嘯編號：115008", "", "", ""),
+                cwa.RSSItem(
+                    "海嘯消息",
+                    "",
+                    "https://example.org/zh-tw/tsunami/details?fileString=11500802",
+                    "",
+                    "",
+                ),
+            ]
+        )
+        self.assertEqual(
+            [event.tsunami_report for event in rss], ["11500802", "11500802", "", ""]
+        )
+
+
 class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
     async def test_injected_session_is_not_closed(self) -> None:
         session = FakeSession([])
@@ -859,6 +898,52 @@ class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
         request_url, options = session.requests[0]
         self.assertEqual(request_url, url)
         self.assertEqual(set(options["params"]), {"_"})
+
+    async def test_reads_public_archive_and_satellite_index(self) -> None:
+        archive = b"""
+        <script>const bad = '<a href="/zh-tw/tsunami/details?fileString=99999999">';</script>
+        <a href="/zh-tw/tsunami/details?fileString=11500801">1</a>
+        <a href="/zh-tw/tsunami/details?fileString=11500802">2</a>
+        """
+        satellite = b"""
+        10:{"img":'LCC_IR1_CR_1000/LCC_IR1_CR_1000-2026-11-30-12-40.jpg'},
+        0:{"img":'LCC_IR1_CR_1000/LCC_IR1_CR_1000-2026-11-30-12-20.jpg'},
+        0:{"img":'LCC_IR1_CR_2750/LCC_IR1_CR_2750-2026-11-30-12-30.jpg'},
+        """
+        session = FakeSession(
+            [
+                FakeResponse(archive, content_type="text/html"),
+                FakeResponse(satellite, content_type="application/javascript"),
+            ]
+        )
+        client = cwa.CWAClient(session=session, api_key="not-used")
+        self.assertEqual(await client.latest_tsunami_report(), "11500802")
+        url, observed_at = await client.latest_satellite_image()
+        self.assertEqual(observed_at, datetime(2026, 11, 30, 12, 20))
+        self.assertEqual(
+            url,
+            f"https://www.cwa.gov.tw{cwa.SATELLITE_IMAGE_PREFIX}2026-11-30-12-20.jpg",
+        )
+        self.assertTrue(
+            all(set(options["params"]) == {"_"} for _, options in session.requests)
+        )
+
+    async def test_tsunami_image_cannot_redirect_to_another_bulletin(self) -> None:
+        url = cwa.tsunami_media_urls("11500802")["tsunami_bulletin"]
+        session = FakeSession(
+            [
+                FakeResponse(
+                    status=302,
+                    headers={"Location": url.replace("11500802", "11500801")},
+                )
+            ]
+        )
+        client = cwa.CWAClient(session=session)
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with self.assertRaises(cwa.CWASecurityError):
+                await client.download_official_media(url, Path(temp_dir), "report")
+            self.assertFalse(list(Path(temp_dir).iterdir()))
+        self.assertEqual(len(session.requests), 1)
 
     async def test_media_rejects_stale_or_invalid_pdfs_and_untrusted_redirects(
         self,

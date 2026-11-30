@@ -27,6 +27,7 @@ from .cwa_client import (
     API_DATASETS,
     CATEGORY_LOCAL_EARTHQUAKE,
     CATEGORY_SIGNIFICANT_EARTHQUAKE,
+    CATEGORY_TSUNAMI,
     STATIC_MEDIA,
     TYPHOON_BULLETIN_URL,
     AlertEvent,
@@ -34,6 +35,7 @@ from .cwa_client import (
     CWAClient,
     CWAClientError,
     WeatherForecast,
+    tsunami_media_urls,
 )
 
 PLUGIN_NAME = "astrbot_plugin_cwa_alert"
@@ -412,16 +414,25 @@ class CWAAlertPlugin(star.Star):
                 )
                 if previous.get("status") == "success":
                     continue
+                media_types = subscription.get("media_types") or ()
                 if (
                     not event.is_cancellation
-                    and subscription.get("media_types")
+                    and media_types
                     and event.category
                     in {
                         "typhoon",
                         "rain",
+                        CATEGORY_TSUNAMI,
                         CATEGORY_SIGNIFICANT_EARTHQUAKE,
                         CATEGORY_LOCAL_EARTHQUAKE,
                     }
+                    and (
+                        event.category != CATEGORY_TSUNAMI
+                        or any(
+                            kind in media_types
+                            for kind in tsunami_media_urls(event.tsunami_report)
+                        )
+                    )
                     and not (previous.get("content") or {}).get("accepted")
                 ):
                     scheduled.append(subscription)
@@ -577,6 +588,8 @@ class CWAAlertPlugin(star.Star):
             urls = {
                 key: STATIC_MEDIA[key] for key in ("rain_warning_map", "rain_forecast")
             }
+        elif event.category == CATEGORY_TSUNAMI:
+            urls = tsunami_media_urls(event.tsunami_report)
         else:
             urls = {
                 "earthquake_report": event.report_image,
@@ -1262,11 +1275,12 @@ class CWAAlertPlugin(star.Star):
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("cwa_media")
-    async def cwa_media(self, event: AstrMessageEvent) -> None:
+    async def cwa_media(self, event: AstrMessageEvent, section: str = "") -> None:
         """Fetch official media for the current group without polling.
 
         Args:
             event: The administrator's group command event.
+            section: Optional selection of tsunami or observation images.
         """
         target = event.unified_msg_origin
         if event.get_message_type() != MessageType.GROUP_MESSAGE:
@@ -1277,13 +1291,16 @@ class CWAAlertPlugin(star.Star):
             reason = "此群組已有圖資查詢正在進行，請稍候。"
         else:
             reason = self._validate_target_umo(target)
+        section = section.strip()
+        if not reason and section not in {"", "海嘯", "觀測"}:
+            reason = "用法：/cwa_media [海嘯｜觀測]"
         if reason:
             await event.send(MessageChain().message(reason).use_t2i(False))
             return
 
         self._manual_media_targets.add(target)
         try:
-            await self._send_latest_media(target)
+            await self._send_latest_media(target, section)
         except Exception as exc:
             error = self._safe_error(exc)
             logger.warning("中央氣象署手動圖資查詢失敗：%s", error)
@@ -1293,11 +1310,12 @@ class CWAAlertPlugin(star.Star):
         finally:
             self._manual_media_targets.discard(target)
 
-    async def _send_latest_media(self, target: str) -> None:
+    async def _send_latest_media(self, target: str, section: str = "") -> None:
         """Collect and send the latest supported official attachments.
 
         Args:
             target: Validated unified message origin of the requesting group.
+            section: Optional selection of tsunami or observation images.
 
         """
         client = self._client_instance()
@@ -1305,13 +1323,35 @@ class CWAAlertPlugin(star.Star):
         media = {
             key: (STATIC_MEDIA[key], None)
             for key in ("rain_warning_map", "rain_forecast")
+            if not section
         }
 
-        if self._settings.get("source_mode") == "rss":
-            notes.append("地震圖資：僅 RSS 模式不查詢開放資料 API。")
-        elif not service.effective_api_key(self._settings):
-            notes.append("地震圖資：需要設定開放資料 API 授權碼。")
+        if section == "觀測":
+            media["radar_composite"] = (STATIC_MEDIA["radar_composite"], None)
+            try:
+                url, observed_at = await client.latest_satellite_image()
+                media["satellite_infrared"] = (url, None)
+                notes.append(
+                    f"衛星雲圖觀測時間：{observed_at:%Y/%m/%d %H:%M}（臺灣時間）。"
+                )
+            except CWAClientError as exc:
+                notes.append(f"無法查詢衛星雲圖：{self._safe_error(exc)}")
         else:
+            try:
+                report = await client.latest_tsunami_report()
+                media.update(
+                    (kind, (url, None))
+                    for kind, url in tsunami_media_urls(report).items()
+                )
+                notes.append(f"海嘯歷史報文：{report[:6]} 第 {int(report[6:])} 報。")
+            except CWAClientError as exc:
+                notes.append(f"無法查詢海嘯圖資：{self._safe_error(exc)}")
+
+        if not section and self._settings.get("source_mode") == "rss":
+            notes.append("地震圖資：僅 RSS 模式不查詢開放資料 API。")
+        elif not section and not service.effective_api_key(self._settings):
+            notes.append("地震圖資：需要設定開放資料 API 授權碼。")
+        elif not section:
             reports: Sequence[AlertEvent] | None = None
             try:
                 reports = await client.fetch_api_alerts(
@@ -1357,21 +1397,24 @@ class CWAAlertPlugin(star.Star):
                 notes.append("地震圖資：找不到附有圖片的地震報告。")
 
         issued = None
-        try:
-            issued = await client.active_typhoon_issued_at()
-        except CWAClientError as exc:
-            notes.append(f"颱風警報狀態無法確認，略過警報圖片：{self._safe_error(exc)}")
-        else:
-            if issued is None:
-                notes.append("官網目前未發布有效颱風警報，略過警報單與動態圖。")
-        cutoff = None
-        if issued:
-            cutoff = issued.replace(tzinfo=service.TAIPEI_TIMEZONE) - timedelta(
-                minutes=5
-            )
-            media["typhoon_bulletin"] = (TYPHOON_BULLETIN_URL, cutoff)
-            media["typhoon_track"] = (STATIC_MEDIA["typhoon_track"], cutoff)
-        media["typhoon_pdf"] = (STATIC_MEDIA["typhoon_pdf"], cutoff)
+        if not section:
+            try:
+                issued = await client.active_typhoon_issued_at()
+            except CWAClientError as exc:
+                notes.append(
+                    f"颱風警報狀態無法確認，略過警報圖片：{self._safe_error(exc)}"
+                )
+            else:
+                if issued is None:
+                    notes.append("官網目前未發布有效颱風警報，略過警報單與動態圖。")
+            cutoff = None
+            if issued:
+                cutoff = issued.replace(tzinfo=service.TAIPEI_TIMEZONE) - timedelta(
+                    minutes=5
+                )
+                media["typhoon_bulletin"] = (TYPHOON_BULLETIN_URL, cutoff)
+                media["typhoon_track"] = (STATIC_MEDIA["typhoon_track"], cutoff)
+            media["typhoon_pdf"] = (STATIC_MEDIA["typhoon_pdf"], cutoff)
 
         fingerprint = uuid4().hex
         directory = self._temp_directory()
@@ -1379,9 +1422,10 @@ class CWAAlertPlugin(star.Star):
         contents: dict[str, dict[str, Any]] = {}
         outcomes: dict[str, tuple[bool, str | None]] = {}
         images: dict[str, Path] = {}
+        labels = service.MEDIA_LABELS | service.MANUAL_MEDIA_LABELS
         with TemporaryDirectory(dir=directory, prefix="media_") as temp:
             for kind, (url, modified_since) in media.items():
-                label = service.MEDIA_LABELS[kind].split("（", 1)[0]
+                label = labels[kind].split("（", 1)[0]
                 if kind == "typhoon_pdf" and not issued:
                     label += "（不作現行警報使用）"
                 content: dict[str, Any] = {
@@ -1432,7 +1476,7 @@ class CWAAlertPlugin(star.Star):
             )
             for kind in images:
                 outcomes[kind] = mixed[0] if mixed else (False, error)
-            if "typhoon_pdf" not in outcomes:
+            if "typhoon_pdf" in contents and "typhoon_pdf" not in outcomes:
                 outcomes["typhoon_pdf"] = (succeeded, error)
             for kind, (part_succeeded, part_error) in outcomes.items():
                 self._delivery_status = service.mark_delivery_status(
