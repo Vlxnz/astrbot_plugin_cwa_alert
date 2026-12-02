@@ -1,4 +1,4 @@
-const bridge = window.AstrBotPluginPage;
+const bridge = window.AstrBotPluginView || window.AstrBotPluginPage;
 
 const CITY_OPTIONS = [
   ["宜蘭縣", "宜蘭縣"],
@@ -32,6 +32,9 @@ const ALERT_OPTIONS = [
   ["typhoon", "颱風"],
   ["rain", "豪雨／大雨"],
   ["wind", "陸上強風"],
+  ["thunderstorm", "大雷雨即時訊息"],
+  ["typhoon_wind", "颱風強風告警"],
+  ["mountain_rain", "山區暴雨警示"],
   ["fog", "濃霧"],
   ["heat", "高溫"],
   ["cold", "低溫"],
@@ -875,7 +878,7 @@ async function testSource() {
       source: requestedSource,
     });
     const details = [
-      result?.ok === false ? "失敗" : "成功",
+      result?.ok === false ? "失敗" : result?.partial ? "部分可用" : "成功",
       sourceLabel(result?.source),
       result?.latency_ms != null ? `${result.latency_ms} ms` : "",
       result?.item_count != null ? `${result.item_count} 筆` : "",
@@ -903,6 +906,9 @@ async function previewSubscription(subscription, kind) {
     });
     if (result?.ok === false) throw new Error(result.message || "無法產生預覽");
     dom.previewMeta.textContent = `${sourceLabel(result?.source)} · ${formatTime(result?.generated_at)}`;
+    if (result?.warning) {
+      dom.previewContent.append(emptyState(result.warning));
+    }
     const messages = asArray(result?.messages);
     if (messages.length === 0) {
       dom.previewContent.append(emptyState("目前沒有可預覽內容"));

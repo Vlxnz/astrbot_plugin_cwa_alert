@@ -51,12 +51,20 @@ ALERT_TYPE_LABELS = {
     "typhoon": "颱風",
     "rain": "豪雨／大雨",
     "wind": "陸上強風",
+    "thunderstorm": "大雷雨即時訊息",
+    "typhoon_wind": "颱風強風告警",
+    "mountain_rain": "山區暴雨警示",
     "fog": "濃霧",
     "heat": "高溫",
     "cold": "低溫",
     "other": "其他天氣警報",
 }
 ALERT_TYPES = tuple(ALERT_TYPE_LABELS)
+_DEFAULT_ALERT_TYPES = tuple(
+    category
+    for category in ALERT_TYPES
+    if category not in {"thunderstorm", "typhoon_wind", "mountain_rain"}
+)
 MEDIA_LABELS = {
     "typhoon_bulletin": "颱風警報單",
     "typhoon_track": "颱風動態圖",
@@ -94,6 +102,7 @@ _CITY_ALIASES = {
 }
 _CATEGORY_ALIASES = {
     **{key: key for key in ALERT_TYPES},
+    **{label: category for category, label in ALERT_TYPE_LABELS.items()},
     "earthquake": "significant_earthquake",
     "significant-earthquake": "significant_earthquake",
     "local-earthquake": "local_earthquake",
@@ -105,21 +114,11 @@ _CATEGORY_ALIASES = {
     "high-temperature": "heat",
     "low_temperature": "cold",
     "low-temperature": "cold",
-    "顯著有感地震": "significant_earthquake",
-    "小區域有感地震": "local_earthquake",
     "地震": "significant_earthquake",
-    "海嘯": "tsunami",
-    "颱風": "typhoon",
     "台風": "typhoon",
     "豪雨": "rain",
     "大雨": "rain",
-    "豪雨／大雨": "rain",
-    "陸上強風": "wind",
     "強風": "wind",
-    "濃霧": "fog",
-    "高溫": "heat",
-    "低溫": "cold",
-    "其他天氣警報": "other",
 }
 _TIME_PATTERN = re.compile(r"^(?:[01]\d|2[0-3]):[0-5]\d$")
 _RSS_TITLE_PREFIX_PATTERN = re.compile(
@@ -305,7 +304,7 @@ def normalize_subscription(raw: Mapping[str, Any]) -> dict[str, Any]:
     if len(forecast_times) > MAX_FORECAST_TIMES:
         raise ValidationError(f"每個群組最多設定 {MAX_FORECAST_TIMES} 個播報時間。")
 
-    alerts_value = raw.get("alert_types", list(ALERT_TYPES))
+    alerts_value = raw.get("alert_types", _DEFAULT_ALERT_TYPES)
     if isinstance(alerts_value, (str, bytes)) or not isinstance(alerts_value, Sequence):
         raise ValidationError("災害類型必須是陣列。")
     alert_types: list[str] = []

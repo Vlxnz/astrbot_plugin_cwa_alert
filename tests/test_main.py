@@ -738,6 +738,40 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin._source_state["active_source"], "rss")
         self.assertTrue(plugin._source_state["rss_alerts_baselined"])
 
+    async def test_new_dataset_failure_keeps_original_alerts_and_api_available(
+        self,
+    ) -> None:
+        target = "qq:group:100"
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._settings = service.default_settings()
+        plugin._settings.update(
+            {
+                "source_mode": "auto",
+                "api_key": "test-key",
+                "subscriptions": [_subscription(target, "rain")],
+            }
+        )
+        plugin._source_state["api_consecutive_failures"] = 2
+        available = _alert(category="rain", title="豪雨特報", source="api")
+        batch_error = main.CWAAlertBatchError(
+            (available,),
+            (("W-C0033-007", main.CWAClientError("大雷雨檔案逾時")),),
+        )
+        plugin._client = SimpleNamespace(
+            api_key="",
+            fetch_api_alerts=AsyncMock(side_effect=batch_error),
+            fetch_rss_alerts=AsyncMock(),
+        )
+        plugin._send_text = AsyncMock(return_value=(True, None))
+
+        await plugin._poll_alerts()
+
+        plugin._send_text.assert_awaited_once()
+        plugin._client.fetch_rss_alerts.assert_not_awaited()
+        self.assertTrue(plugin._source_state["api_available"])
+        self.assertEqual(plugin._source_state["api_consecutive_failures"], 0)
+        self.assertIn("W-C0033-007", plugin._source_state["last_api_error"])
+
     async def test_rss_weather_fetches_cities_concurrently_and_keeps_successes(
         self,
     ) -> None:

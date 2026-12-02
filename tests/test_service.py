@@ -215,6 +215,22 @@ class SourceSelectionTests(unittest.TestCase):
 
 
 class EventTests(unittest.TestCase):
+    def test_new_categories_use_local_area_and_require_opt_in(self) -> None:
+        rule = {
+            "enabled": True,
+            "cities": ["臺北市"],
+            "alert_types": ["typhoon", "rain"],
+        }
+        for category in ("thunderstorm", "typhoon_wind", "mountain_rain"):
+            with self.subTest(category=category):
+                local_rule = {**rule, "alert_types": [category]}
+                event = {"category": category, "areas": ["臺北市"]}
+                self.assertFalse(service.subscription_accepts_event(rule, event))
+                self.assertTrue(service.subscription_accepts_event(local_rule, event))
+                event["areas"] = ["花蓮縣"]
+                self.assertFalse(service.subscription_accepts_event(local_rule, event))
+                self.assertFalse(service.should_download_typhoon_bulletin(event))
+
     """Validate event identity, filtering, and formatting."""
 
     def setUp(self) -> None:

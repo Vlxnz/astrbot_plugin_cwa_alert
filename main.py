@@ -28,7 +28,9 @@ from .cwa_client import (
     CATEGORY_LOCAL_EARTHQUAKE,
     CATEGORY_SIGNIFICANT_EARTHQUAKE,
     CATEGORY_TSUNAMI,
+    FILE_ALERT_FORMATS,
     STATIC_MEDIA,
+    SUPPLEMENTAL_ALERT_DATASET_IDS,
     TYPHOON_BULLETIN_URL,
     AlertEvent,
     CWAAlertBatchError,
@@ -230,15 +232,29 @@ class CWAAlertPlugin(star.Star):
             try:
                 events = await self._client_instance().fetch_api_alerts()
             except CWAAlertBatchError as exc:
-                partial_events = exc.partial_events
-                api_error = exc
+                error = self._safe_error(exc)
+                supplemental_only = SUPPLEMENTAL_ALERT_DATASET_IDS.issuperset(
+                    exc.failed_dataset_ids
+                )
+                if supplemental_only:
+                    if self._source_state.get("last_api_error") != error:
+                        logger.warning(
+                            "中央氣象署新增警報資料集部分無法取得：%s", error
+                        )
+                    events = exc.partial_events
+                    source = "api"
+                else:
+                    partial_events = exc.partial_events
+                    api_error = exc
                 self._source_state = service.update_source_state(
                     self._settings,
                     self._source_state,
                     source="api",
-                    succeeded=False,
-                    error=self._safe_error(exc),
+                    succeeded=supplemental_only,
+                    error=error,
                 )
+                if supplemental_only:
+                    self._source_state["last_api_error"] = error
             except Exception as exc:
                 api_error = exc
                 self._source_state = service.update_source_state(
@@ -389,6 +405,10 @@ class CWAAlertPlugin(star.Star):
             if is_earthquake:
                 currently_eligible = self._event_is_recent(event, minutes=5)
             elif event.source == "rss":
+                currently_eligible = self._event_is_recent(event, hours=6)
+            elif API_DATASETS.get(event.category) in FILE_ALERT_FORMATS and (
+                event.is_cancellation or not self._parse_datetime(event.expires_at)
+            ):
                 currently_eligible = self._event_is_recent(event, hours=6)
             dispatchable = dispatchable and currently_eligible
 
@@ -1638,6 +1658,7 @@ class CWAAlertPlugin(star.Star):
         generated_at = datetime.now(service.TAIPEI_TIMEZONE).isoformat(
             timespec="seconds"
         )
+        preview_warning = ""
         try:
             if kind == "weather":
                 city = service.normalize_city(payload.get("city"))
@@ -1646,7 +1667,17 @@ class CWAAlertPlugin(star.Star):
                     service.format_weather_forecast(forecast) for forecast in forecasts
                 ]
             elif kind == "alerts":
-                events = await self._fetch_alert_source(source)
+                try:
+                    events = await self._fetch_alert_source(source)
+                except CWAAlertBatchError as exc:
+                    if not exc.partial_events and not (
+                        SUPPLEMENTAL_ALERT_DATASET_IDS.issuperset(
+                            exc.failed_dataset_ids
+                        )
+                    ):
+                        raise
+                    events = exc.partial_events
+                    preview_warning = self._safe_error(exc)
                 messages = [service.format_alert_event(event) for event in events[:5]]
             else:
                 raise service.ValidationError("預覽類型只支援天氣或警報。")
@@ -1656,6 +1687,7 @@ class CWAAlertPlugin(star.Star):
                     "source": source,
                     "generated_at": generated_at,
                     "messages": messages,
+                    "warning": preview_warning,
                 }
             )
         except Exception as exc:

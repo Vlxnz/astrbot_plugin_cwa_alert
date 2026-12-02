@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import importlib.util
+import json
 import ssl
 import sys
 import tempfile
@@ -13,6 +14,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
+from zipfile import ZipFile
 
 from PIL import Image
 
@@ -298,6 +300,15 @@ class FakeSession:
 
 
 class CityAndClassificationTests(unittest.TestCase):
+    def test_rss_titles_distinguish_the_three_new_local_alerts(self) -> None:
+        for title, category in (
+            ("發布大雷雨即時訊息", "thunderstorm"),
+            ("發布颱風強風告警訊息", "typhoon_wind"),
+            ("發布山區暴雨警示訊息", "mountain_rain"),
+        ):
+            with self.subTest(title=title):
+                self.assertEqual(cwa.classify_alert(f"12/02 15:15 {title}"), category)
+
     def test_city_map_contains_exactly_22_unique_codes(self) -> None:
         self.assertEqual(len(cwa.CITY_RSS_CODES), 22)
         self.assertEqual(len(set(cwa.CITY_RSS_CODES.values())), 22)
@@ -400,7 +411,7 @@ class RSSTests(unittest.TestCase):
 
 
 class APINormalizationTests(unittest.TestCase):
-    def test_all_eight_fixed_dataset_ids_are_locked(self) -> None:
+    def test_fixed_dataset_ids_are_locked(self) -> None:
         self.assertEqual(
             cwa.API_DATASETS,
             {
@@ -412,6 +423,11 @@ class APINormalizationTests(unittest.TestCase):
                 "cold": "W-C0033-004",
                 "heat": "W-C0033-005",
                 "typhoon": "W-C0034-001",
+                "wind": "W-C0033-006",
+                "thunderstorm": "W-C0033-007",
+                "typhoon_wind": "W-C0033-008",
+                "mountain_rain": "W-C0033-009",
+                "fog": "W-C0033-010",
             },
         )
         self.assertEqual(
@@ -648,6 +664,65 @@ class APIAlertBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("?", str(error))
         self.assertNotIn(secret, error.failure_summaries[failed_dataset_id])
 
+    async def test_matching_specialized_warning_replaces_integrated_duplicate(
+        self,
+    ) -> None:
+        combined = {
+            "records": {
+                "record": [
+                    {
+                        "datasetInfo": {
+                            "datasetDescription": "陸上強風特報",
+                            "issueTime": "2026-12-01 22:44:00",
+                        },
+                        "contents": {"content": {"contentText": "新北市風力偏強。"}},
+                        "hazardConditions": {
+                            "hazards": {
+                                "hazard": [
+                                    {
+                                        "info": {
+                                            "phenomena": "陸上強風",
+                                            "language": "zh-TW",
+                                        }
+                                    }
+                                ]
+                            }
+                        },
+                    }
+                ]
+            }
+        }
+        specialized = {
+            "records": {
+                "info": [
+                    {
+                        "event": "強風",
+                        "headline": "陸上強風特報(黃色燈號)",
+                        "effective": "2026-12-01T22:44:00+08:00",
+                        "area": [{"areaDesc": "新北市瑞芳區"}],
+                    }
+                ]
+            }
+        }
+        selected = ("W-C0033-002", "W-C0033-006")
+        original = cwa.normalize_api_alerts(selected[0], combined)
+        dedicated = cwa.normalize_api_alerts(selected[1], specialized)
+        client = cwa.CWAClient(session=FakeSession([]), api_key="test")
+        with patch.object(
+            client,
+            "fetch_api_alert_dataset",
+            AsyncMock(side_effect=[original, dedicated]),
+        ):
+            self.assertEqual(await client.fetch_api_alerts(selected), dedicated)
+        with patch.object(
+            client,
+            "fetch_api_alert_dataset",
+            AsyncMock(side_effect=[original, cwa.CWAClientError("資料集逾時")]),
+        ):
+            with self.assertRaises(cwa.CWAAlertBatchError) as caught:
+                await client.fetch_api_alerts(selected)
+            self.assertEqual(caught.exception.partial_events, original)
+
     async def test_all_success_preserves_dataset_and_event_order(self) -> None:
         selected = cwa.ALERT_DATASET_IDS
         releases = {dataset_id: asyncio.Event() for dataset_id in selected}
@@ -734,6 +809,152 @@ class TsunamiReportTests(unittest.TestCase):
 
 
 class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_api_diagnostic_checks_file_alerts_when_forecast_times_out(
+        self,
+    ) -> None:
+        client = cwa.CWAClient(session=FakeSession([]), api_key="test")
+        fetch_weather = AsyncMock(side_effect=cwa.CWAClientError("連線逾時"))
+        fetch_alerts = AsyncMock(return_value=())
+        with (
+            patch.object(client, "fetch_api_weather", fetch_weather),
+            patch.object(client, "fetch_api_alerts", fetch_alerts),
+        ):
+            result = await client.test_api()
+
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["partial"])
+        self.assertIn("縣市預報：連線逾時", result["message"])
+        self.assertEqual(
+            set(fetch_alerts.await_args.args[0]), cwa.SUPPLEMENTAL_ALERT_DATASET_IDS
+        )
+
+    async def test_new_alert_sources_use_official_formats_and_normalize(self) -> None:
+        cap = """<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+          <identifier>test-warning</identifier><sent>2026-12-02T14:00:00+08:00</sent>
+          <status>Actual</status><msgType>Cancel</msgType><scope>Public</scope>
+          <info><language>en-US</language><headline>English</headline></info>
+          <info><language>zh-TW</language><event>告警</event>
+            <headline>官方警報</headline><description>請注意。</description>
+            <expires>2026-12-02T16:00:00+08:00</expires>
+            <area><areaDesc>臺北市信義區</areaDesc></area>
+          </info></alert>"""
+        packed = BytesIO()
+        with ZipFile(packed, "w") as archive:
+            archive.writestr("alerts/one.cap", cap)
+            archive.writestr("alerts/two.xml", cap.replace("Actual", "Exercise"))
+        datastore = json.dumps(
+            {
+                "records": {
+                    "info": [
+                        {
+                            "event": "特報",
+                            "headline": "第一筆特報",
+                            "effective": "2026-12-02T14:00:00+08:00",
+                            "area": [{"CountyName": "臺北市"}],
+                        },
+                        {
+                            "event": "特報",
+                            "headline": "第二筆特報",
+                            "effective": "2026-12-02T14:00:00+08:00",
+                            "area": [{"areaDesc": "花蓮縣"}],
+                        },
+                    ]
+                }
+            }
+        ).encode()
+        for category, number, format_name, content_type, body, count in (
+            ("wind", "006", "JSON", "application/json", datastore, 2),
+            ("thunderstorm", "007", "ZIP", "application/zip", packed.getvalue(), 1),
+            ("typhoon_wind", "008", "CAP", "application/cap+xml", cap.encode(), 1),
+            ("mountain_rain", "009", "CAP", "application/xml", cap.encode(), 1),
+            ("fog", "010", "JSON", "application/json", datastore, 2),
+        ):
+            with self.subTest(category=category):
+                code = f"W-C0033-{number}"
+                session = FakeSession([FakeResponse(body, content_type=content_type)])
+                client = cwa.CWAClient(
+                    session=session, api_key="test", request_attempts=1
+                )
+                events = await client.fetch_api_alert_dataset(code)
+                self.assertEqual(len(events), count)
+                self.assertEqual({event.category for event in events}, {category})
+                event = events[0]
+                self.assertEqual(event.areas, ("臺北市",))
+                base = (
+                    cwa.API_BASE_URL if format_name == "JSON" else cwa.FILE_API_BASE_URL
+                )
+                self.assertEqual(session.requests[0][0], f"{base}/{code}")
+                self.assertEqual(
+                    session.requests[0][1]["params"]["format"], format_name
+                )
+                if format_name != "JSON":
+                    self.assertEqual(event.title, "官方警報")
+                    self.assertEqual(event.official_id, "test-warning")
+                    self.assertTrue(event.is_cancellation)
+
+    async def test_cap_and_zip_errors_are_bounded_and_redirect_is_rejected(
+        self,
+    ) -> None:
+        for code, response, error in (
+            (
+                "W-C0033-007",
+                FakeResponse(b"invalid", content_type="application/zip"),
+                cwa.CWAParseError,
+            ),
+            (
+                "W-C0033-008",
+                FakeResponse(
+                    '<!DOCTYPE alert [<!ENTITY x "data">]><alert/>'.encode("utf-16"),
+                    content_type="text/xml",
+                ),
+                cwa.CWASecurityError,
+            ),
+            (
+                "W-C0033-008",
+                FakeResponse(
+                    status=302,
+                    headers={"Location": f"{cwa.FILE_API_BASE_URL}/W-C0033-009"},
+                ),
+                cwa.CWASecurityError,
+            ),
+        ):
+            with self.subTest(code=code, error=error):
+                session = FakeSession([response])
+                client = cwa.CWAClient(
+                    session=session, api_key="test", request_attempts=1
+                )
+                with self.assertRaises(error):
+                    await client.fetch_api_alert_dataset(code)
+                self.assertEqual(len(session.requests), 1)
+
+    async def test_empty_warning_archive_and_cap_document_are_healthy(self) -> None:
+        empty_archive = BytesIO()
+        with ZipFile(empty_archive, "w"):
+            pass
+        session = FakeSession(
+            [
+                FakeResponse(empty_archive.getvalue(), content_type="application/zip"),
+                FakeResponse(b"<alerts/>", content_type="application/cap+xml"),
+            ]
+        )
+        client = cwa.CWAClient(session=session, api_key="test", request_attempts=1)
+        self.assertEqual(await client.fetch_api_alert_dataset("W-C0033-007"), ())
+        self.assertEqual(await client.fetch_api_alert_dataset("W-C0033-008"), ())
+
+    async def test_cap_archive_rejects_oversized_uncompressed_member(self) -> None:
+        packed = BytesIO()
+        with ZipFile(packed, "w") as archive:
+            archive.writestr("oversized.cap", b"0" * 128)
+        session = FakeSession(
+            [
+                FakeResponse(packed.getvalue(), content_type="application/zip"),
+            ]
+        )
+        client = cwa.CWAClient(session=session, api_key="test", request_attempts=1)
+        with patch.object(cwa, "MAX_XML_BYTES", 100):
+            with self.assertRaises(cwa.CWAResponseTooLargeError):
+                await client.fetch_api_alert_dataset("W-C0033-007")
+
     async def test_injected_session_is_not_closed(self) -> None:
         session = FakeSession([])
         client = cwa.CWAClient(session=session)

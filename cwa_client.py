@@ -16,7 +16,7 @@ import ssl
 import warnings
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from io import BytesIO
@@ -25,11 +25,13 @@ from types import MappingProxyType
 from typing import Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from xml.etree import ElementTree
+from zipfile import BadZipFile, ZipFile
 
 import aiohttp
 from PIL import Image, UnidentifiedImageError
 
 API_BASE_URL = "https://opendata.cwa.gov.tw/api/v1/rest/datastore"
+FILE_API_BASE_URL = "https://opendata.cwa.gov.tw/fileapi/v1/opendataapi"
 API_DATASETS = {
     "weather": "F-C0032-001",
     "significant_earthquake": "E-A0015-001",
@@ -39,10 +41,24 @@ API_DATASETS = {
     "cold": "W-C0033-004",
     "heat": "W-C0033-005",
     "typhoon": "W-C0034-001",
+    "wind": "W-C0033-006",
+    "thunderstorm": "W-C0033-007",
+    "typhoon_wind": "W-C0033-008",
+    "mountain_rain": "W-C0033-009",
+    "fog": "W-C0033-010",
 }
 ALERT_DATASET_IDS = tuple(
     dataset_id for name, dataset_id in API_DATASETS.items() if name != "weather"
 )
+SUPPLEMENTAL_ALERT_DATASET_IDS = frozenset(
+    API_DATASETS[name]
+    for name in ("wind", "thunderstorm", "typhoon_wind", "mountain_rain", "fog")
+)
+FILE_ALERT_FORMATS = {
+    API_DATASETS["thunderstorm"]: "ZIP",
+    API_DATASETS["typhoon_wind"]: "CAP",
+    API_DATASETS["mountain_rain"]: "CAP",
+}
 
 RSS_WARNING_URL = "https://www.cwa.gov.tw/rss/Data/cwa_warning.xml"
 RSS_FORECAST_URL_TEMPLATE = "https://www.cwa.gov.tw/rss/forecast/{code}.xml"
@@ -68,6 +84,8 @@ MEDIA_TYPES = {
 
 MAX_XML_BYTES = 2 * 1024 * 1024
 MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_CAP_ARCHIVE_BYTES = 8 * 1024 * 1024
+MAX_CAP_ARCHIVE_MEMBERS = 512
 MAX_PNG_BYTES = 8 * 1024 * 1024
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -77,6 +95,9 @@ CATEGORY_TSUNAMI = "tsunami"
 CATEGORY_TYPHOON = "typhoon"
 CATEGORY_RAIN = "rain"
 CATEGORY_WIND = "wind"
+CATEGORY_THUNDERSTORM = "thunderstorm"
+CATEGORY_TYPHOON_WIND = "typhoon_wind"
+CATEGORY_MOUNTAIN_RAIN = "mountain_rain"
 CATEGORY_FOG = "fog"
 CATEGORY_HEAT = "heat"
 CATEGORY_COLD = "cold"
@@ -89,6 +110,9 @@ CATEGORY_LABELS = {
     CATEGORY_TYPHOON: "颱風",
     CATEGORY_RAIN: "豪雨／大雨",
     CATEGORY_WIND: "陸上強風",
+    CATEGORY_THUNDERSTORM: "大雷雨即時訊息",
+    CATEGORY_TYPHOON_WIND: "颱風強風告警",
+    CATEGORY_MOUNTAIN_RAIN: "山區暴雨警示",
     CATEGORY_FOG: "濃霧",
     CATEGORY_HEAT: "高溫",
     CATEGORY_COLD: "低溫",
@@ -327,6 +351,16 @@ def classify_alert(title: str, description: str = "") -> str:
 
     title_text = str(title or "")
     text = f"{title_text}\n{description or ''}"
+    for phrase, category in (
+        ("大雷雨即時訊息", CATEGORY_THUNDERSTORM),
+        ("颱風強風告警", CATEGORY_TYPHOON_WIND),
+        ("山區暴雨警示", CATEGORY_MOUNTAIN_RAIN),
+    ):
+        if phrase in title_text or (
+            title_text.strip() in {"", "天氣警特報", "即時訊息"}
+            and phrase in str(description or "")
+        ):
+            return category
     if re.search(r"小區域.{0,8}地震|地震小區域", text):
         return CATEGORY_LOCAL_EARTHQUAKE
     if "地震" in title_text or re.search(r"地震(?:報告|資訊|消息)", text):
@@ -825,9 +859,7 @@ def _find_record_list(value: Any, keys: Sequence[str]) -> tuple[Mapping[str, Any
     return ()
 
 
-def _api_event_records(
-    dataset_id: str, records: Mapping[str, Any]
-) -> tuple[Mapping[str, Any], ...]:
+def _api_event_records(dataset_id: str, records: Any) -> tuple[Mapping[str, Any], ...]:
     if dataset_id in {
         API_DATASETS["significant_earthquake"],
         API_DATASETS["local_earthquake"],
@@ -838,11 +870,43 @@ def _api_event_records(
     elif dataset_id == API_DATASETS["typhoon"]:
         keys = ("tropicalCyclone", "typhoon", "record")
     else:
+        cap_records = tuple(_iter_cap_records(records))
+        if cap_records:
+            return cap_records
+        if dataset_id in SUPPLEMENTAL_ALERT_DATASET_IDS:
+            return ()
         keys = ("record", "hazard", "location")
     found = _find_record_list(records, keys)
     if found:
         return found
-    return (records,) if records else ()
+    return (records,) if isinstance(records, Mapping) and records else ()
+
+
+def _iter_cap_records(records: Any) -> Iterable[Mapping[str, Any]]:
+    """Keep each localized CAP info block with its alert envelope."""
+    for record in _iter_mappings(records):
+        for key, value in record.items():
+            if str(key).lower() != "info":
+                continue
+            items = _as_sequence(value) if not isinstance(value, Mapping) else (value,)
+            infos = tuple(
+                info
+                for info in items
+                if isinstance(info, Mapping)
+                and any(
+                    str(field).lower()
+                    in {"headline", "event", "description", "expires"}
+                    for field in info
+                )
+            )
+            localized = tuple(
+                info
+                for info in infos
+                if str(info.get("language") or "zh-TW").lower().startswith("zh")
+            )
+            envelope = {field: item for field, item in record.items() if field != key}
+            for info in localized or infos:
+                yield {**envelope, "info": info}
 
 
 def _fixed_category_for_dataset(dataset_id: str) -> str | None:
@@ -853,6 +917,11 @@ def _fixed_category_for_dataset(dataset_id: str) -> str | None:
         API_DATASETS["typhoon"]: CATEGORY_TYPHOON,
         API_DATASETS["cold"]: CATEGORY_COLD,
         API_DATASETS["heat"]: CATEGORY_HEAT,
+        API_DATASETS["wind"]: CATEGORY_WIND,
+        API_DATASETS["thunderstorm"]: CATEGORY_THUNDERSTORM,
+        API_DATASETS["typhoon_wind"]: CATEGORY_TYPHOON_WIND,
+        API_DATASETS["mountain_rain"]: CATEGORY_MOUNTAIN_RAIN,
+        API_DATASETS["fog"]: CATEGORY_FOG,
     }.get(dataset_id)
 
 
@@ -869,7 +938,7 @@ def normalize_api_alerts(
 
     if dataset_id not in ALERT_DATASET_IDS:
         raise ValueError(f"不支援的中央氣象署資料集：{dataset_id}")
-    records = _as_mapping(payload.get("records"))
+    records = payload.get("records", {})
     fixed_category = _fixed_category_for_dataset(dataset_id)
     dataset_description = _find_first_value(
         records,
@@ -877,7 +946,13 @@ def normalize_api_alerts(
     )
     events: list[AlertEvent] = []
     for record in _api_event_records(dataset_id, records):
-        title = _find_first_value(
+        cap_info = record.get("info")
+        if isinstance(cap_info, Mapping):
+            status = _find_first_value(record, ("status",)).lower()
+            scope = _find_first_value(record, ("scope",)).lower()
+            if (status and status != "actual") or (scope and scope != "public"):
+                continue
+        title = _find_first_value(cap_info, ("headline",)) or _find_first_value(
             record,
             (
                 "ReportType",
@@ -890,6 +965,8 @@ def normalize_api_alerts(
             ),
         )
         description = _find_first_value(
+            cap_info, ("description",)
+        ) or _find_first_value(
             record,
             (
                 "ReportContent",
@@ -915,7 +992,7 @@ def normalize_api_alerts(
         effective = _find_first_value(
             record,
             ("effective", "startTime", "OriginTime", "originTime"),
-        )
+        ) or _find_first_value(cap_info, ("onset",))
         expires = _find_first_value(record, ("expires", "endTime"))
         official_id = _find_first_value(
             record,
@@ -935,10 +1012,12 @@ def normalize_api_alerts(
         )
         area_texts = _collect_values(
             record,
-            ("locationName", "LocationName", "areaDesc", "areaName"),
+            ("locationName", "areaDesc", "areaName", "CountyName"),
         )
-        area_source = "\n".join((*area_texts, title, description))
-        areas = extract_cities(area_source)
+        combined = f"{title}\n{description}"
+        areas = extract_cities("\n".join(area_texts)) or extract_cities(combined)
+        if not areas and dataset_id == API_DATASETS["weather_warning"]:
+            areas = extract_cities(_find_first_value(record, ("contentText",)))
         bulletin_direct = _find_first_value(
             record,
             ("bulletinNo", "bulletinNumber", "reportNo"),
@@ -947,7 +1026,6 @@ def normalize_api_alerts(
         bulletin_no = bulletin_direct or (
             bulletin_match.group(1) if bulletin_match else ""
         )
-        combined = f"{title}\n{description}"
         events.append(
             AlertEvent(
                 source="api",
@@ -961,7 +1039,10 @@ def normalize_api_alerts(
                 link=link,
                 official_id=official_id,
                 bulletin_no=bulletin_no,
-                is_cancellation=bool(_CANCELLATION_PATTERN.search(combined)),
+                is_cancellation=(
+                    _find_first_value(record, ("msgType",)).lower() == "cancel"
+                    or bool(_CANCELLATION_PATTERN.search(combined))
+                ),
                 report_image=_find_first_value(record, ("ReportImageURI",))
                 if category
                 in {CATEGORY_SIGNIFICANT_EARTHQUAKE, CATEGORY_LOCAL_EARTHQUAKE}
@@ -983,6 +1064,111 @@ def normalize_api_alerts(
             )
         )
     return tuple(events)
+
+
+def _parse_cap_file(data: bytes, dataset_id: str) -> tuple[AlertEvent, ...]:
+    """Decode a bounded CAP file and reuse the dataset alert normalizer."""
+    if len(data) > MAX_XML_BYTES:
+        raise CWAResponseTooLargeError("警報 CAP 檔案超過安全大小上限。")
+    if not data.strip():
+        return ()
+    if _XML_DECLARATION_PATTERN.search(data.replace(b"\x00", b"")):
+        raise CWASecurityError("警報檔案含有不允許的 DTD 或 ENTITY 宣告。")
+    try:
+        root = ElementTree.fromstring(data)
+    except (ElementTree.ParseError, ValueError) as exc:
+        raise CWAParseError("中央氣象署警報檔案 XML 格式無法解析。") from exc
+
+    records = []
+    for alert in root.iter():
+        if _local_name(alert.tag) != "alert":
+            continue
+        record: dict[str, Any] = {
+            name: _child_text(alert, name)
+            for name in ("identifier", "sent", "msgType", "status", "scope")
+        }
+        record["info"] = [
+            {
+                **{
+                    name: _child_text(info, name)
+                    for name in (
+                        "language",
+                        "headline",
+                        "event",
+                        "description",
+                        "instruction",
+                        "web",
+                        "effective",
+                        "onset",
+                        "expires",
+                    )
+                },
+                "area": [
+                    {"areaDesc": _child_text(area, "areaDesc")}
+                    for area in info
+                    if _local_name(area.tag) == "area"
+                ],
+            }
+            for info in alert
+            if _local_name(info.tag) == "info"
+        ]
+        records.append(record)
+    if not records and _local_name(root.tag) not in {
+        "alerts",
+        "cwbopendata",
+        "cwaopendata",
+        "dataset",
+        "records",
+    }:
+        raise CWAParseError("中央氣象署警報檔案未提供可辨識的 CAP 資料。")
+    return normalize_api_alerts(dataset_id, {"records": records})
+
+
+def _parse_cap_archive(data: bytes, dataset_id: str) -> tuple[AlertEvent, ...]:
+    """Read CAP members in memory with entry and decompression limits."""
+    if not data.strip():
+        return ()
+    events: list[AlertEvent] = []
+    try:
+        with ZipFile(BytesIO(data)) as archive:
+            members = [entry for entry in archive.infolist() if not entry.is_dir()]
+            if (
+                len(members) > MAX_CAP_ARCHIVE_MEMBERS
+                or sum(entry.file_size for entry in members) > MAX_CAP_ARCHIVE_BYTES
+            ):
+                raise CWAResponseTooLargeError("警報 ZIP 解壓後超過安全大小上限。")
+            cap_members = [
+                entry
+                for entry in members
+                if entry.filename.lower().endswith((".cap", ".xml"))
+            ]
+            if members and not cap_members:
+                raise CWAParseError("警報 ZIP 未提供可辨識的 CAP 檔案。")
+            for entry in cap_members:
+                if entry.file_size > MAX_XML_BYTES:
+                    raise CWAResponseTooLargeError(
+                        "警報 ZIP 內的 CAP 檔案超過安全大小上限。"
+                    )
+                with archive.open(entry) as member:
+                    events.extend(
+                        _parse_cap_file(member.read(MAX_XML_BYTES + 1), dataset_id)
+                    )
+    except CWAClientError:
+        raise
+    except (BadZipFile, OSError, RuntimeError, ValueError) as exc:
+        raise CWAParseError("中央氣象署警報 ZIP 格式無法解析。") from exc
+    return tuple(events)
+
+
+def _warning_issue(event: AlertEvent) -> tuple[str, int, bool] | None:
+    """Match a CAP bulletin to its integrated-warning issue time."""
+    try:
+        issued = datetime.fromisoformat(event.published_at)
+    except ValueError:
+        return None
+    if issued.tzinfo is None:
+        issued = issued.replace(tzinfo=timezone(timedelta(hours=8)))
+    return event.category, int(issued.timestamp()), event.is_cancellation
 
 
 def validate_typhoon_url(url: str) -> str:
@@ -1035,7 +1221,7 @@ def _validate_cwa_data_url(url: str, source_kind: str) -> str:
 
     Args:
         url: Initial or redirected URL.
-        source_kind: One of ``api``, ``rss``, or ``media``.
+        source_kind: One of ``api``, ``file_api``, ``rss``, or ``media``.
 
     Returns:
         Normalized HTTPS URL without a fragment.
@@ -1056,11 +1242,13 @@ def _validate_cwa_data_url(url: str, source_kind: str) -> str:
         raise CWASecurityError("中央氣象署重新導向使用未允許的連接埠。")
 
     hostname = (parsed.hostname or "").lower()
-    if source_kind == "api":
-        allowed_paths = {
-            f"/api/v1/rest/datastore/{dataset_id}"
-            for dataset_id in API_DATASETS.values()
-        }
+    if source_kind in {"api", "file_api"}:
+        base_url, datasets = (
+            (API_BASE_URL, API_DATASETS.values())
+            if source_kind == "api"
+            else (FILE_API_BASE_URL, FILE_ALERT_FORMATS)
+        )
+        allowed_paths = {f"{urlsplit(base_url).path}/{code}" for code in datasets}
         if hostname != "opendata.cwa.gov.tw" or parsed.path not in allowed_paths:
             raise CWASecurityError("開放資料 API 重新導向離開允許的主機或資料集。")
         netloc = "opendata.cwa.gov.tw"
@@ -1188,7 +1376,7 @@ class CWAClient:
                 trust_env=True,
                 headers={
                     "Accept-Encoding": "gzip, deflate",
-                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.6",
+                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.8",
                 },
             )
         if self._session.closed:
@@ -1286,6 +1474,12 @@ class CWAClient:
                                 urljoin(current_url, location),
                                 source_kind,
                             )
+                            if source_kind in {"api", "file_api"} and (
+                                urlsplit(current_url).path != urlsplit(initial_url).path
+                            ):
+                                raise CWASecurityError(
+                                    "開放資料 API 重新導向至不同資料集。"
+                                )
                             if source_kind == "media":
                                 initial_path = urlsplit(initial_url).path
                                 if initial_path.startswith(SATELLITE_IMAGE_PREFIX) or (
@@ -1378,6 +1572,34 @@ class CWAClient:
 
         if dataset_id not in ALERT_DATASET_IDS:
             raise ValueError(f"不支援的中央氣象署警報資料集：{dataset_id}")
+        if file_format := FILE_ALERT_FORMATS.get(dataset_id):
+            if not self.api_key:
+                raise CWAAuthenticationError(401, "尚未設定中央氣象署開放資料授權碼。")
+            raw = await self._request_bytes(
+                f"{FILE_API_BASE_URL}/{dataset_id}",
+                source_kind="file_api",
+                source_label="中央氣象署開放資料檔案 API",
+                limit=MAX_CAP_ARCHIVE_BYTES if file_format == "ZIP" else MAX_XML_BYTES,
+                accepted_types=(
+                    (
+                        "application/zip",
+                        "application/x-zip-compressed",
+                        "application/octet-stream",
+                    )
+                    if file_format == "ZIP"
+                    else (
+                        "application/xml",
+                        "text/xml",
+                        "application/cap+xml",
+                        "application/octet-stream",
+                        "text/plain",
+                    )
+                ),
+                params={"Authorization": self.api_key, "format": file_format},
+            )
+            if file_format == "ZIP":
+                return _parse_cap_archive(raw, dataset_id)
+            return _parse_cap_file(raw, dataset_id)
         payload = await self.fetch_api_dataset(dataset_id)
         return normalize_api_alerts(dataset_id, payload)
 
@@ -1389,7 +1611,7 @@ class CWAClient:
 
         Args:
             dataset_ids: Optional alert dataset selection. Defaults to all
-                seven IDs in ``ALERT_DATASET_IDS`` order.
+                datasets in ``ALERT_DATASET_IDS`` order.
 
         Returns:
             All normalized events in dataset order and each dataset's original
@@ -1413,6 +1635,15 @@ class CWAClient:
             *(self.fetch_api_alert_dataset(dataset_id) for dataset_id in selected),
             return_exceptions=True,
         )
+        covered_areas: dict[tuple[str, int, bool], set[str]] = {}
+        for dataset_id, result in zip(selected, results, strict=True):
+            if dataset_id not in (API_DATASETS["wind"], API_DATASETS["fog"]):
+                continue
+            if isinstance(result, BaseException):
+                continue
+            for event in result:
+                if event.areas and (issue := _warning_issue(event)):
+                    covered_areas.setdefault(issue, set()).update(event.areas)
         events: list[AlertEvent] = []
         failures: list[tuple[str, BaseException]] = []
         for dataset_id, result in zip(selected, results, strict=True):
@@ -1423,7 +1654,13 @@ class CWAClient:
                     raise result
                 failures.append((dataset_id, result))
                 continue
-            events.extend(result)
+            for event in result:
+                if dataset_id == API_DATASETS["weather_warning"]:
+                    issue = _warning_issue(event)
+                    cities = covered_areas.get(issue) if issue else None
+                    if cities and set(event.areas).issubset(cities):
+                        continue
+                events.append(event)
         if failures:
             raise CWAAlertBatchError(
                 events,
@@ -1460,12 +1697,45 @@ class CWAClient:
     async def test_api(self) -> Mapping[str, Any]:
         """Test API connectivity without exposing the authorization code."""
 
-        payload = await self.fetch_api_dataset(API_DATASETS["weather"])
-        count = len(normalize_api_weather(payload))
+        if not self.api_key:
+            raise CWAAuthenticationError(401, "尚未設定中央氣象署開放資料授權碼。")
+        datasets = tuple(
+            code for code in ALERT_DATASET_IDS if code in SUPPLEMENTAL_ALERT_DATASET_IDS
+        )
+        forecasts, alerts = await asyncio.gather(
+            self.fetch_api_weather(),
+            self.fetch_api_alerts(datasets),
+            return_exceptions=True,
+        )
+        if isinstance(forecasts, BaseException) and not isinstance(
+            forecasts, CWAClientError
+        ):
+            raise forecasts
+        if isinstance(alerts, BaseException) and not isinstance(
+            alerts, CWAAlertBatchError
+        ):
+            raise alerts
+        if isinstance(forecasts, CWAClientError):
+            count = 0
+            weather_detail = f"縣市預報：{forecasts}"
+        else:
+            count = len(forecasts)
+            weather_detail = f"已取得 {count} 個縣市預報。"
+        if isinstance(alerts, CWAAlertBatchError):
+            alert_details = str(alerts)
+            successful_datasets = len(datasets) - len(alerts.failed_dataset_ids)
+        else:
+            alert_details = f"{len(datasets)} 個新增警報資料集連線及格式驗證成功。"
+            successful_datasets = len(datasets)
+        ok = not isinstance(forecasts, CWAClientError) or successful_datasets > 0
+        partial = isinstance(forecasts, CWAClientError) or successful_datasets < len(
+            datasets
+        )
         return {
-            "ok": True,
+            "ok": ok,
             "source": "api",
-            "message": f"開放資料 API 連線成功，共取得 {count} 個縣市預報。",
+            "message": f"{weather_detail}\n{alert_details}",
+            "partial": ok and partial,
             "count": count,
         }
 
