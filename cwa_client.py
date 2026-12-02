@@ -29,9 +29,11 @@ from zipfile import BadZipFile, ZipFile
 
 import aiohttp
 from PIL import Image, UnidentifiedImageError
+from yarl import URL
 
 API_BASE_URL = "https://opendata.cwa.gov.tw/api/v1/rest/datastore"
 FILE_API_BASE_URL = "https://opendata.cwa.gov.tw/fileapi/v1/opendataapi"
+FILE_API_STORAGE_HOST = "cwaopendata.s3.ap-northeast-1.amazonaws.com"
 API_DATASETS = {
     "weather": "F-C0032-001",
     "significant_earthquake": "E-A0015-001",
@@ -252,6 +254,10 @@ class CWAParseError(CWAClientError):
 
 class CWASecurityError(CWAClientError):
     """Raised when a response or redirect violates a security policy."""
+
+
+class _CWAAlertFileMissing(CWAClientError):
+    """An on-demand CAP file is not present at its official storage path."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1066,6 +1072,17 @@ def normalize_api_alerts(
     return tuple(events)
 
 
+def _is_s3_missing_key(data: bytes) -> bool:
+    """Recognize the S3 missing-object error without trusting arbitrary XML."""
+    if _XML_DECLARATION_PATTERN.search(data.replace(b"\x00", b"")):
+        return False
+    try:
+        root = ElementTree.fromstring(data)
+    except (ElementTree.ParseError, ValueError):
+        return False
+    return _local_name(root.tag) == "error" and _child_text(root, "Code") == "NoSuchKey"
+
+
 def _parse_cap_file(data: bytes, dataset_id: str) -> tuple[AlertEvent, ...]:
     """Decode a bounded CAP file and reuse the dataset alert normalizer."""
     if len(data) > MAX_XML_BYTES:
@@ -1216,12 +1233,15 @@ def validate_typhoon_png(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def _validate_cwa_data_url(url: str, source_kind: str) -> str:
+def _validate_cwa_data_url(
+    url: str, source_kind: str, *, file_dataset_id: str = ""
+) -> str:
     """Validate one API or RSS URL before issuing its request.
 
     Args:
         url: Initial or redirected URL.
         source_kind: One of ``api``, ``file_api``, ``rss``, or ``media``.
+        file_dataset_id: Original file dataset allowed to redirect to storage.
 
     Returns:
         Normalized HTTPS URL without a fragment.
@@ -1236,13 +1256,24 @@ def _validate_cwa_data_url(url: str, source_kind: str) -> str:
         port = parsed.port
     except (TypeError, ValueError) as exc:
         raise CWASecurityError("中央氣象署重新導向網址格式不正確。") from exc
-    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+    if (
+        parsed.scheme.lower() != "https"
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         raise CWASecurityError("中央氣象署資料來源只允許使用受驗證的 HTTPS 網址。")
     if port not in (None, 443):
         raise CWASecurityError("中央氣象署重新導向使用未允許的連接埠。")
 
     hostname = (parsed.hostname or "").lower()
-    if source_kind in {"api", "file_api"}:
+    if source_kind == "file_api" and hostname == FILE_API_STORAGE_HOST:
+        file_format = FILE_ALERT_FORMATS.get(file_dataset_id)
+        if not file_format or parsed.path != (
+            f"/Warning/{file_dataset_id}.{file_format.lower()}"
+        ):
+            raise CWASecurityError("開放資料 API 重新導向離開允許的主機或資料集。")
+        netloc = FILE_API_STORAGE_HOST
+    elif source_kind in {"api", "file_api"}:
         base_url, datasets = (
             (API_BASE_URL, API_DATASETS.values())
             if source_kind == "api"
@@ -1376,7 +1407,7 @@ class CWAClient:
                 trust_env=True,
                 headers={
                     "Accept-Encoding": "gzip, deflate",
-                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.8",
+                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.9",
                 },
             )
         if self._session.closed:
@@ -1441,10 +1472,15 @@ class CWAClient:
         session = await self._ensure_session()
         last_error: BaseException | None = None
         initial_url = _validate_cwa_data_url(url, source_kind)
+        initial_path = urlsplit(initial_url).path
+        file_dataset_id = (
+            initial_path.rsplit("/", 1)[-1] if source_kind == "file_api" else ""
+        )
         request_params = dict(params or {})
         for attempt in range(self.request_attempts):
             try:
                 current_url = initial_url
+                on_file_storage = False
                 should_retry = False
                 loop = asyncio.get_running_loop()
                 deadline = loop.time() + self.timeout_seconds
@@ -1453,8 +1489,10 @@ class CWAClient:
                     if remaining_timeout <= 0:
                         raise asyncio.TimeoutError
                     async with session.get(
-                        current_url,
-                        params=request_params,
+                        URL(current_url, encoded=True)
+                        if on_file_storage
+                        else current_url,
+                        params=None if on_file_storage else request_params,
                         allow_redirects=False,
                         ssl=self._ssl_context,
                         timeout=aiohttp.ClientTimeout(total=remaining_timeout),
@@ -1473,15 +1511,34 @@ class CWAClient:
                             current_url = _validate_cwa_data_url(
                                 urljoin(current_url, location),
                                 source_kind,
+                                file_dataset_id=file_dataset_id,
                             )
+                            next_url = urlsplit(current_url)
+                            next_on_storage = next_url.hostname == FILE_API_STORAGE_HOST
+                            if next_on_storage:
+                                # Keep S3 signature parameters, never the CWA API key.
+                                secret = request_params.get("Authorization", "")
+                                if any(
+                                    key.lower() == "authorization"
+                                    or (secret and (secret in key or secret in value))
+                                    for key, value in parse_qsl(
+                                        next_url.query, keep_blank_values=True
+                                    )
+                                ):
+                                    raise CWASecurityError(
+                                        "官方檔案重新導向帶有不允許的授權資訊。"
+                                    )
+                            elif on_file_storage:
+                                raise CWASecurityError(
+                                    "官方檔案下載重新導向離開允許的儲存位置。"
+                                )
                             if source_kind in {"api", "file_api"} and (
-                                urlsplit(current_url).path != urlsplit(initial_url).path
+                                not next_on_storage and next_url.path != initial_path
                             ):
                                 raise CWASecurityError(
                                     "開放資料 API 重新導向至不同資料集。"
                                 )
                             if source_kind == "media":
-                                initial_path = urlsplit(initial_url).path
                                 if initial_path.startswith(SATELLITE_IMAGE_PREFIX) or (
                                     initial_path.lower().startswith("/webdata/oldtsu/")
                                 ):
@@ -1492,8 +1549,20 @@ class CWAClient:
                                         raise CWASecurityError(
                                             "官方圖資重新導向到不同報次或觀測時間。"
                                         )
+                            on_file_storage = next_on_storage
                             continue
                         if status >= 400:
+                            if (
+                                status == 404
+                                and on_file_storage
+                                and FILE_ALERT_FORMATS[file_dataset_id] == "CAP"
+                                and self._content_type(response)
+                                in ("application/xml", "text/xml")
+                                and _is_s3_missing_key(
+                                    await self._read_limited(response, 8 * 1024)
+                                )
+                            ):
+                                raise _CWAAlertFileMissing("官方儲存位置暫無檔案。")
                             if (status == 429 or status >= 500) and (
                                 attempt + 1 < self.request_attempts
                             ):
@@ -1502,6 +1571,10 @@ class CWAClient:
                             if source_kind == "media":
                                 raise CWAHTTPError(
                                     status, f"{source_label}回應 HTTP {status}。"
+                                )
+                            if on_file_storage and status in (401, 403):
+                                raise CWAHTTPError(
+                                    status, f"官方檔案儲存主機回應 HTTP {status}。"
                                 )
                             self._raise_status(status, source_label)
                         content_type = self._content_type(response)
@@ -1567,36 +1640,50 @@ class CWAClient:
         selected = {normalize_city(city) for city in cities}
         return tuple(forecast for forecast in forecasts if forecast.city in selected)
 
-    async def fetch_api_alert_dataset(self, dataset_id: str) -> tuple[AlertEvent, ...]:
-        """Fetch and normalize one alert dataset."""
+    async def fetch_api_alert_dataset(
+        self, dataset_id: str, *, missing_files: set[str] | None = None
+    ) -> tuple[AlertEvent, ...]:
+        """Fetch and normalize an alert dataset, optionally recording missing files."""
 
         if dataset_id not in ALERT_DATASET_IDS:
             raise ValueError(f"不支援的中央氣象署警報資料集：{dataset_id}")
         if file_format := FILE_ALERT_FORMATS.get(dataset_id):
             if not self.api_key:
                 raise CWAAuthenticationError(401, "尚未設定中央氣象署開放資料授權碼。")
-            raw = await self._request_bytes(
-                f"{FILE_API_BASE_URL}/{dataset_id}",
-                source_kind="file_api",
-                source_label="中央氣象署開放資料檔案 API",
-                limit=MAX_CAP_ARCHIVE_BYTES if file_format == "ZIP" else MAX_XML_BYTES,
-                accepted_types=(
-                    (
-                        "application/zip",
-                        "application/x-zip-compressed",
-                        "application/octet-stream",
-                    )
+            binary_types = ("application/octet-stream", "binary/octet-stream")
+            try:
+                raw = await self._request_bytes(
+                    f"{FILE_API_BASE_URL}/{dataset_id}",
+                    source_kind="file_api",
+                    source_label="中央氣象署開放資料檔案 API",
+                    limit=MAX_CAP_ARCHIVE_BYTES
                     if file_format == "ZIP"
-                    else (
-                        "application/xml",
-                        "text/xml",
-                        "application/cap+xml",
-                        "application/octet-stream",
-                        "text/plain",
-                    )
-                ),
-                params={"Authorization": self.api_key, "format": file_format},
-            )
+                    else MAX_XML_BYTES,
+                    accepted_types=(
+                        (
+                            "application/zip",
+                            "application/x-zip-compressed",
+                            *binary_types,
+                        )
+                        if file_format == "ZIP"
+                        else (
+                            "application/xml",
+                            "text/xml",
+                            "application/cap+xml",
+                            "text/plain",
+                            *binary_types,
+                        )
+                    ),
+                    params={
+                        "Authorization": self.api_key,
+                        "format": file_format,
+                        "downloadType": "WEB",
+                    },
+                )
+            except _CWAAlertFileMissing:
+                if missing_files is not None:
+                    missing_files.add(dataset_id)
+                return ()
             if file_format == "ZIP":
                 return _parse_cap_archive(raw, dataset_id)
             return _parse_cap_file(raw, dataset_id)
@@ -1606,12 +1693,15 @@ class CWAClient:
     async def fetch_api_alerts(
         self,
         dataset_ids: Iterable[str] | None = None,
+        *,
+        missing_files: set[str] | None = None,
     ) -> tuple[AlertEvent, ...]:
         """Fetch selected alert datasets concurrently and preserve ordering.
 
         Args:
             dataset_ids: Optional alert dataset selection. Defaults to all
                 datasets in ``ALERT_DATASET_IDS`` order.
+            missing_files: Optional collection of on-demand files not published.
 
         Returns:
             All normalized events in dataset order and each dataset's original
@@ -1632,7 +1722,12 @@ class CWAClient:
             raise ValueError(f"不支援的中央氣象署警報資料集：{invalid[0]}")
 
         results = await asyncio.gather(
-            *(self.fetch_api_alert_dataset(dataset_id) for dataset_id in selected),
+            *(
+                self.fetch_api_alert_dataset(dataset_id, missing_files=missing_files)
+                if missing_files is not None and dataset_id in FILE_ALERT_FORMATS
+                else self.fetch_api_alert_dataset(dataset_id)
+                for dataset_id in selected
+            ),
             return_exceptions=True,
         )
         covered_areas: dict[tuple[str, int, bool], set[str]] = {}
@@ -1702,9 +1797,10 @@ class CWAClient:
         datasets = tuple(
             code for code in ALERT_DATASET_IDS if code in SUPPLEMENTAL_ALERT_DATASET_IDS
         )
+        missing_files: set[str] = set()
         forecasts, alerts = await asyncio.gather(
             self.fetch_api_weather(),
-            self.fetch_api_alerts(datasets),
+            self.fetch_api_alerts(datasets, missing_files=missing_files),
             return_exceptions=True,
         )
         if isinstance(forecasts, BaseException) and not isinstance(
@@ -1725,8 +1821,13 @@ class CWAClient:
             alert_details = str(alerts)
             successful_datasets = len(datasets) - len(alerts.failed_dataset_ids)
         else:
-            alert_details = f"{len(datasets)} 個新增警報資料集連線及格式驗證成功。"
+            available = len(datasets) - len(missing_files)
+            alert_details = f"{available} 個新增警報資料集連線及格式驗證成功。"
             successful_datasets = len(datasets)
+        if missing_files:
+            alert_details += (
+                f"\n官方儲存位置暫無檔案：{'、'.join(sorted(missing_files))}。"
+            )
         ok = not isinstance(forecasts, CWAClientError) or successful_datasets > 0
         partial = isinstance(forecasts, CWAClientError) or successful_datasets < len(
             datasets

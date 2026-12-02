@@ -864,14 +864,23 @@ class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
         ).encode()
         for category, number, format_name, content_type, body, count in (
             ("wind", "006", "JSON", "application/json", datastore, 2),
-            ("thunderstorm", "007", "ZIP", "application/zip", packed.getvalue(), 1),
+            ("thunderstorm", "007", "ZIP", "binary/octet-stream", packed.getvalue(), 1),
             ("typhoon_wind", "008", "CAP", "application/cap+xml", cap.encode(), 1),
             ("mountain_rain", "009", "CAP", "application/xml", cap.encode(), 1),
             ("fog", "010", "JSON", "application/json", datastore, 2),
         ):
             with self.subTest(category=category):
                 code = f"W-C0033-{number}"
-                session = FakeSession([FakeResponse(body, content_type=content_type)])
+                responses = [FakeResponse(body, content_type=content_type)]
+                storage = (
+                    f"https://{cwa.FILE_API_STORAGE_HOST}/Warning/{code}"
+                    f".{format_name.lower()}?X-Amz-Signature=ab%2F%2B%3D"
+                )
+                if format_name != "JSON":
+                    responses.insert(
+                        0, FakeResponse(status=302, headers={"Location": storage})
+                    )
+                session = FakeSession(responses)
                 client = cwa.CWAClient(
                     session=session, api_key="test", request_attempts=1
                 )
@@ -888,9 +897,125 @@ class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
                     session.requests[0][1]["params"]["format"], format_name
                 )
                 if format_name != "JSON":
+                    self.assertEqual(
+                        session.requests[0][1]["params"]["downloadType"], "WEB"
+                    )
+                    self.assertEqual(
+                        session.requests[0][1]["params"]["Authorization"], "test"
+                    )
+                    storage_url, options = session.requests[1]
+                    self.assertEqual(str(storage_url), storage)
+                    self.assertIsNone(options["params"])
                     self.assertEqual(event.title, "官方警報")
                     self.assertEqual(event.official_id, "test-warning")
                     self.assertTrue(event.is_cancellation)
+
+    async def test_storage_rejects_other_paths_hosts_and_cwa_key(self) -> None:
+        code = "W-C0033-008"
+        storage = f"https://{cwa.FILE_API_STORAGE_HOST}/Warning/{code}.cap"
+        for url in (
+            storage.replace("008.cap", "009.cap"),
+            storage.replace("/Warning/", "/Other/"),
+            storage.replace(cwa.FILE_API_STORAGE_HOST, "untrusted.example"),
+            storage.replace("https:", "http:"),
+            storage.replace("/Warning", ":444/Warning"),
+            storage + "?%41uthorization=other",
+            storage + "?token=%43WA-PRIVATE",
+        ):
+            with self.subTest(url=url):
+                session = FakeSession(
+                    [FakeResponse(status=302, headers={"Location": url})]
+                )
+                client = cwa.CWAClient(
+                    session=session, api_key="CWA-PRIVATE", request_attempts=1
+                )
+                with self.assertRaises(cwa.CWASecurityError):
+                    await client.fetch_api_alert_dataset(code)
+                self.assertEqual(len(session.requests), 1)
+
+    async def test_storage_redirect_cannot_send_key_back_to_file_api(self) -> None:
+        code = "W-C0033-008"
+        storage = f"https://{cwa.FILE_API_STORAGE_HOST}/Warning/{code}.cap"
+        session = FakeSession(
+            [
+                FakeResponse(status=302, headers={"Location": storage}),
+                FakeResponse(
+                    status=302, headers={"Location": f"{cwa.FILE_API_BASE_URL}/{code}"}
+                ),
+            ]
+        )
+        client = cwa.CWAClient(session=session, api_key="test", request_attempts=1)
+        with self.assertRaises(cwa.CWASecurityError):
+            await client.fetch_api_alert_dataset(code)
+        self.assertEqual(len(session.requests), 2)
+
+    async def test_missing_cap_is_reported_in_diagnostic_as_available(self) -> None:
+        code = "W-C0033-008"
+        storage = f"https://{cwa.FILE_API_STORAGE_HOST}/Warning/{code}.cap"
+        session = FakeSession(
+            [
+                FakeResponse(status=302, headers={"Location": storage}),
+                FakeResponse(
+                    b"<Error><Code>NoSuchKey</Code></Error>",
+                    status=404,
+                    content_type="application/xml",
+                ),
+            ]
+        )
+        client = cwa.CWAClient(session=session, api_key="test", request_attempts=1)
+        with (
+            patch.object(client, "fetch_api_weather", AsyncMock(return_value=())),
+            patch.object(cwa, "ALERT_DATASET_IDS", (code,)),
+        ):
+            result = await client.test_api()
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["partial"])
+        self.assertIn(f"暫無檔案：{code}", result["message"])
+
+    async def test_unverified_missing_file_responses_remain_errors(self) -> None:
+        for code, extension, on_storage, status, body in (
+            (
+                "W-C0033-008",
+                "cap",
+                False,
+                404,
+                b"<Error><Code>NoSuchKey</Code></Error>",
+            ),
+            (
+                "W-C0033-008",
+                "cap",
+                True,
+                404,
+                b"<Error><Code>NoSuchBucket</Code></Error>",
+            ),
+            ("W-C0033-008", "cap", True, 404, b"<not-xml"),
+            (
+                "W-C0033-008",
+                "cap",
+                True,
+                403,
+                b"<Error><Code>AccessDenied</Code></Error>",
+            ),
+            ("W-C0033-007", "zip", True, 404, b"<Error><Code>NoSuchKey</Code></Error>"),
+        ):
+            with self.subTest(
+                code=code, on_storage=on_storage, status=status, body=body
+            ):
+                responses = [
+                    FakeResponse(body, status=status, content_type="application/xml")
+                ]
+                if on_storage:
+                    storage = f"https://{cwa.FILE_API_STORAGE_HOST}/Warning/{code}.{extension}"
+                    responses.insert(
+                        0, FakeResponse(status=302, headers={"Location": storage})
+                    )
+                session = FakeSession(responses)
+                client = cwa.CWAClient(
+                    session=session, api_key="test", request_attempts=1
+                )
+                with self.assertRaises(cwa.CWAHTTPError) as raised:
+                    await client.fetch_api_alert_dataset(code)
+                self.assertEqual(raised.exception.status, status)
 
     async def test_cap_and_zip_errors_are_bounded_and_redirect_is_rejected(
         self,
