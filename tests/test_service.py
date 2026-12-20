@@ -329,6 +329,177 @@ class EventTests(unittest.TestCase):
                     service.event_fingerprint(variant),
                 )
 
+    def test_scoped_official_id_ignores_copy_edits_but_not_versions(self) -> None:
+        event = {
+            "source": "api",
+            "category": "typhoon",
+            "official_id_kind": "api",
+            "official_id": "annual-cyclone-03",
+            "title": "海上颱風警報",
+            "bulletin_no": "第 3 報",
+            "published_at": "2026-07-12T08:30:00+08:00",
+            "description": "最早收到的完整正文。",
+        }
+        same = {**event, "description": "後來收到的同報次摘要。"}
+        keys = service.event_identity_keys(event)
+        self.assertEqual(keys[0], service.event_identity_keys(same)[0])
+        self.assertEqual(keys[-1], service.event_fingerprint(event))
+        for variant in (
+            {**same, "source": "rss", "official_id_kind": "rss_guid"},
+            {**same, "bulletin_no": "4"},
+            {**same, "published_at": "2026-07-12T08:30:01+08:00"},
+            {**same, "is_cancellation": True},
+            {**same, "msg_type": "update"},
+        ):
+            with self.subTest(variant=variant):
+                self.assertFalse(
+                    set(keys[:-1]) & set(service.event_identity_keys(variant)[:-1])
+                )
+        update = {**event, "msg_type": "update"}
+        self.assertEqual(
+            service.event_fingerprint(event), service.event_fingerprint(update)
+        )
+        self.assertFalse(set(keys[:-1]) & set(service.event_identity_keys(update)[:-1]))
+
+    def test_generic_page_and_same_county_never_identify_unrelated_events(self) -> None:
+        event = {
+            "source": "api",
+            "category": "thunderstorm",
+            "official_id_kind": "cap",
+            "official_id": "cwa-cap-envelope-123",
+            "title": "大雷雨即時訊息",
+            "published_at": "2026-07-12T08:30:00+08:00",
+            "areas": ["新北市"],
+            "description": "請小心。",
+            "display_areas": ["新北市烏來區"],
+        }
+        other_area = {**event, "display_areas": ["新北市坪林區"]}
+        self.assertEqual(
+            service.event_fingerprint(event), service.event_fingerprint(other_area)
+        )
+        self.assertFalse(
+            set(service.event_identity_keys(event)[:-1])
+            & set(service.event_identity_keys(other_area)[:-1])
+        )
+        page = {
+            **event,
+            "source": "rss",
+            "official_id_kind": "url",
+            "official_id": "https://www.cwa.gov.tw/V8/C/P/Warning/",
+        }
+        self.assertFalse(
+            set(service.event_identity_keys(page)[:-1])
+            & set(
+                service.event_identity_keys({**page, "description": "不同報文。"})[:-1]
+            )
+        )
+
+    def test_issued_time_and_structured_reports_disambiguate_same_source_ids(
+        self,
+    ) -> None:
+        for category, field, report, next_report in (
+            ("tsunami", "tsunami_report", "11500802", "11500803"),
+            ("significant_earthquake", "earthquake_report", "115081", "115082"),
+            ("local_earthquake", "earthquake_report", "115000", "115001"),
+        ):
+            event = {
+                "category": category,
+                "source": "api",
+                "official_id": "provider-id",
+                "issue_at": "2026-07-12T08:30:00+08:00",
+                "description": "完整正文。",
+                field: report,
+            }
+            keys = set(service.event_identity_keys(event)[:-1])
+            for variant in (
+                {**event, field: ""},
+                {**event, field: next_report},
+                {**event, "issue_at": "2026-07-12T08:30:01+08:00"},
+            ):
+                with self.subTest(category=category, variant=variant):
+                    self.assertTrue(
+                        keys.isdisjoint(service.event_identity_keys(variant)[:-1])
+                    )
+
+    def test_unnumbered_quakes_with_different_origins_are_not_merged(self) -> None:
+        event = {
+            "category": "local_earthquake",
+            "source": "api",
+            "official_id": "115000",
+            "earthquake_report": "115000",
+            "issue_at": "2026-07-12T08:30:00+08:00",
+            "origin_at": "2026-07-12T08:28:31+08:00",
+            "location": "花蓮縣近海",
+        }
+        keys = set(service.event_identity_keys(event)[:-1])
+        self.assertEqual(len(keys), 1)
+        for variant in (
+            {**event, "origin_at": "2026-07-12T08:28:32+08:00"},
+            {**event, "location": "臺東縣近海"},
+        ):
+            self.assertTrue(keys.isdisjoint(service.event_identity_keys(variant)[:-1]))
+
+    def test_exact_official_report_keys_bridge_api_and_rss_summaries(self) -> None:
+        for category, field, number, next_number in (
+            ("tsunami", "tsunami_report", "11500802", "11500803"),
+            ("significant_earthquake", "earthquake_report", "81", "82"),
+        ):
+            with self.subTest(category=category):
+                api = {
+                    "category": category,
+                    "source": "api",
+                    field: number,
+                    "issue_at": "2026-07-12T08:30:00+08:00",
+                    "description": "完整正文。",
+                }
+                rss = {
+                    **api,
+                    "source": "rss",
+                    "issue_at": "2026-07-12T00:30:00Z",
+                    "description": "不同的短摘要。",
+                }
+                self.assertEqual(
+                    service.event_identity_keys(api)[0],
+                    service.event_identity_keys(rss)[0],
+                )
+                self.assertNotEqual(
+                    service.event_identity_keys(api)[0],
+                    service.event_identity_keys({**rss, field: next_number})[0],
+                )
+                self.assertNotEqual(
+                    service.event_identity_keys(api)[0],
+                    service.event_identity_keys({**rss, "is_cancellation": True})[0],
+                )
+
+    def test_api_earthquake_report_with_matching_roc_year_shares_annual_number(
+        self,
+    ) -> None:
+        api = {
+            "category": "significant_earthquake",
+            "source": "api",
+            "earthquake_report": "115081",
+            "issue_at": "2026-07-12T08:30:00+08:00",
+            "description": "完整正文。",
+        }
+        rss = {
+            **api,
+            "source": "rss",
+            "earthquake_report": "081",
+            "description": "短摘要。",
+        }
+        self.assertEqual(
+            service.event_identity_keys(api)[0], service.event_identity_keys(rss)[0]
+        )
+        for invalid in ("114081", "115000", "000"):
+            with self.subTest(invalid=invalid):
+                no_report_key = service.event_identity_keys(
+                    {**api, "earthquake_report": invalid}
+                )
+                self.assertEqual(len(no_report_key), 2)
+                self.assertNotEqual(
+                    no_report_key[0], service.event_identity_keys(rss)[0]
+                )
+
     def test_national_alert_ignores_city_but_local_alert_uses_intersection(
         self,
     ) -> None:
@@ -387,7 +558,7 @@ class EventTests(unittest.TestCase):
             }
         )
 
-        self.assertIn("【中央氣象署｜颱風】", text)
+        self.assertTrue(text.startswith("【中央氣象署｜海上陸上颱風警報】"))
         self.assertIn("2026/07/12 08:30", text)
         self.assertIn("影響區域：臺北市、新北市", text)
         self.assertIn("https://www.cwa.gov.tw/warning", text)
@@ -411,7 +582,118 @@ class EventTests(unittest.TestCase):
                 "is_cancellation": True,
             }
         )
-        self.assertIn("解除／取消資訊", text)
+        self.assertEqual(text, "【中央氣象署｜解除颱風警報】")
+        generated = service.format_alert_event(
+            {"category": "tsunami", "title": "海嘯警報", "is_cancellation": True}
+        )
+        self.assertEqual(generated, "【中央氣象署｜海嘯警報（解除）】")
+
+    def test_cancellation_keeps_verb_when_removing_matching_rss_time(self) -> None:
+        alert = {
+            "category": "typhoon",
+            "title": "07/12 06:00 解除海上陸上颱風警報",
+            "issue_at": "2026-07-12T06:00:00+08:00",
+            "is_cancellation": True,
+        }
+        text = service.format_alert_event(alert)
+        self.assertEqual(text.splitlines()[0], "【中央氣象署｜解除海上陸上颱風警報】")
+        self.assertEqual(text.count("06:00"), 1)
+        changed_issue = service.format_alert_event(
+            {**alert, "issue_at": "2026-07-12T06:05:00+08:00"}
+        )
+        self.assertIn("07/12 06:00 解除海上陸上颱風警報", changed_issue)
+
+    def test_short_warning_preserves_original_scope_and_official_instruction(
+        self,
+    ) -> None:
+        text = service.format_alert_event(
+            {
+                "category": "thunderstorm",
+                "title": "07/12 08:30 發布：大雷雨即時訊息",
+                "issue_at": "2026-07-12T08:30:00+08:00",
+                "expires_at": "2026-07-12T09:00:00+08:00",
+                "areas": ["新北市"],
+                "display_areas": ["新北市烏來區、坪林區"],
+                "description": "對流發展旺盛。",
+                "instruction": "請勿前往河邊。",
+            }
+        )
+        self.assertTrue(text.startswith("【中央氣象署｜大雷雨即時訊息】"))
+        self.assertIn("影響區域：新北市烏來區、坪林區", text)
+        self.assertIn("警示至：2026/07/12 09:00", text)
+        self.assertIn("官方指引：請勿前往河邊。", text)
+
+    def test_earthquake_origin_is_not_relabeled_as_issue_time(self) -> None:
+        text = service.format_alert_event(
+            {
+                "category": "significant_earthquake",
+                "title": "第081號顯著有感地震報告",
+                "issue_at": "2026-07-12T08:30:00+08:00",
+                "origin_at": "2026-07-12T08:29:00+08:00",
+                "magnitude": "5.2",
+                "location": "臺東縣近海",
+                "depth_km": "12.6",
+                "max_intensity": "5弱",
+                "description": "發布後請留意餘震。",
+            }
+        )
+        self.assertIn("發震時間：2026/07/12 08:29:00", text)
+        self.assertIn("規模：5.2｜震央：臺東縣近海", text)
+        self.assertIn("深度：12.6 公里｜最大震度：5弱", text)
+        self.assertNotIn("發布時間：", text)
+
+    def test_known_missing_issue_time_does_not_display_a_fallback_as_published(
+        self,
+    ) -> None:
+        event = {
+            "category": "rain",
+            "title": "大雨特報",
+            "published_at": "2026-07-12T08:30:00+08:00",
+        }
+        legacy = service.format_alert_event({**event, "issue_at": None})
+        missing = service.format_alert_event({**event, "issue_at": ""})
+        self.assertIn("發布時間：2026/07/12 08:30", legacy)
+        self.assertNotIn("發布時間：", missing)
+
+    def test_earthquake_adds_only_structured_details_missing_from_prose(self) -> None:
+        event = {
+            "category": "significant_earthquake",
+            "title": "第081號顯著有感地震報告",
+            "origin_at": "2026-07-12T08:29:57+08:00",
+            "magnitude": "5.2",
+            "location": "臺東縣近海",
+            "depth_km": "12.6",
+            "max_intensity": "5弱",
+            "description": "地震規模為5.2，震央位於臺東縣近海。",
+        }
+        text = service.format_alert_event(event)
+        self.assertIn("發震時間：2026/07/12 08:29:57", text)
+        self.assertIn("深度：12.6 公里｜最大震度：5弱", text)
+        self.assertNotIn("規模：", text)
+        self.assertNotIn("震央：", text)
+        different = service.format_alert_event({**event, "description": "規模5.21。"})
+        self.assertIn("規模：5.2", different)
+
+    def test_link_keeps_only_the_known_tsunami_archive_parameter(self) -> None:
+        report = "https://scweb.cwa.gov.tw/zh-tw/tsunami/details"
+        for link, expected in (
+            (
+                report + "?Authorization=secret&fileString=11500802&tracking=42#top",
+                report + "?fileString=11500802",
+            ),
+            (report + "?fileString=private", report),
+            (report + "?fileString=11500802&fileString=11500803", report),
+            (
+                "https://example.test/zh-tw/tsunami/details?fileString=11500802",
+                "https://example.test/zh-tw/tsunami/details",
+            ),
+        ):
+            with self.subTest(link=link):
+                text = service.format_alert_event(
+                    {"category": "tsunami", "title": "海嘯消息", "link": link}
+                )
+                self.assertTrue(text.startswith("【中央氣象署｜海嘯消息】"))
+                self.assertEqual(text.splitlines()[-1], expected)
 
     def test_typhoon_bulletin_requires_active_sea_warning(self) -> None:
         self.assertTrue(
@@ -507,6 +789,30 @@ class FormattingAndScheduleTests(unittest.TestCase):
 
         self.assertIn("1. 今日白天", text)
         self.assertNotIn("今日白天－未提供", text)
+
+    def test_weather_range_shows_the_day_only_when_it_changes(self) -> None:
+        text = service.format_weather_forecast(
+            {
+                "city": "臺北市",
+                "periods": [
+                    {
+                        "start": "2026-12-30T06:00:00+08:00",
+                        "end": "2026-12-30T18:00:00+08:00",
+                    },
+                    {
+                        "start": "2026-12-30T18:00:00+08:00",
+                        "end": "2026-12-31T06:00:00+08:00",
+                    },
+                    {
+                        "start": "2026-12-31T18:00:00+08:00",
+                        "end": "2027-01-01T06:00:00+08:00",
+                    },
+                ],
+            }
+        )
+        self.assertIn("12/30 06:00－18:00", text)
+        self.assertIn("12/30 18:00－12/31 06:00", text)
+        self.assertIn("2026/12/31 18:00－2027/01/01 06:00", text)
 
     def test_split_message_preserves_content_and_limit(self) -> None:
         text = "標題\n\n" + "甲" * 25 + "。" + "乙" * 25 + "\n\n結尾"
@@ -612,6 +918,22 @@ class StateTests(unittest.TestCase):
             self.now.isoformat(),
         )
 
+    def test_seen_event_resolved_identity_preserves_existing_record(self) -> None:
+        name = service.event_identity_keys(self.event)[0]
+        state = service.mark_event_seen({}, self.event, fingerprint=name, now=self.now)
+        state[name]["dispatchable"] = True
+
+        updated = service.mark_event_seen(
+            state,
+            self.event,
+            fingerprint=name,
+            now=self.now + timedelta(minutes=1),
+        )
+
+        self.assertEqual(list(updated), [name])
+        self.assertTrue(updated[name]["dispatchable"])
+        self.assertEqual(updated[name]["first_seen_at"], self.now.isoformat())
+
     def test_seen_pruning_applies_age_and_count(self) -> None:
         records = {
             "old": {
@@ -675,6 +997,25 @@ class StateTests(unittest.TestCase):
         self.assertEqual(state[key]["status"], "success")
         self.assertIsNone(state[key]["error"])
         self.assertIsNotNone(state[key]["delivered_at"])
+
+    def test_unconfirmed_delivery_is_not_reported_as_success(self) -> None:
+        fp = service.event_fingerprint(self.event)
+        umo = "qq:group:123"
+        state = service.mark_delivery_status(
+            {},
+            event_fingerprint_value=fp,
+            target_umo=umo,
+            part="text",
+            succeeded=False,
+            unconfirmed=True,
+            now=self.now,
+        )
+
+        record = state[service.delivery_key(fp, umo, "text")]
+        self.assertEqual(record["status"], "unconfirmed")
+        self.assertEqual(record["error"], "平台未確認是否送達。")
+        self.assertIsNone(record["delivered_at"])
+        self.assertFalse(service.delivery_succeeded(state, fp, umo, "text"))
 
     def test_prune_delivery_rejects_invalid_limits(self) -> None:
         with self.assertRaises(ValueError):

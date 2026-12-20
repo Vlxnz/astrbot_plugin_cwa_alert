@@ -120,6 +120,15 @@ CATEGORY_LABELS = {
     CATEGORY_COLD: "低溫",
     CATEGORY_OTHER: "其他天氣警報",
 }
+_API_DIAGNOSTIC_LABELS = {
+    dataset_id: {
+        "weather": "縣市預報",
+        "weather_warning": "綜合警特報",
+    }.get(name, CATEGORY_LABELS.get(name, name))
+    for name, dataset_id in API_DATASETS.items()
+}
+_API_DIAGNOSTIC_CONCURRENCY = 5
+_API_DIAGNOSTIC_TIMEOUT_SECONDS = 8
 
 # The codes are published on the CWA RSS service page.  Keep the canonical
 # spelling used by the agency and normalize common 台/臺 input separately.
@@ -160,9 +169,58 @@ _SATELLITE_FIRST_FRAME = re.compile(
     rb"""(?m)^\s*0\s*:\s*\{\s*["']img["']\s*:\s*["']LCC_IR1_CR_1000/"""
     rb"""LCC_IR1_CR_1000-([0-9]{4}(?:-[0-9]{2}){4})\.jpg["']"""
 )
-_CANCELLATION_PATTERN = re.compile(
-    r"(?:解除|取消|撤銷|終止|結束).{0,8}(?:警報|特報|資訊)|(?:警報|特報).{0,8}(?:解除|取消|結束)"
+_RSS_HEADLINE_PREFIX = re.compile(
+    r"^\s*(?:(?:\d{4}[/-])?\d{1,2}[/-]\d{1,2}\s+)?"
+    r"(?:\d{1,2}:\d{2}(?::\d{2})?\s*)?(?:中央氣象署\s*[:：]?\s*)?"
+    r"(?:發布\s*)?"
 )
+_GENERIC_ALERT_HEADLINE = re.compile(
+    r"(?:綜合)?(?:天氣)?(?:警報[、／/]特報|警特報|警報|特報|即時訊息)"
+)
+_CANCELLATION_WORD = r"(?:解除|取消|撤銷|終止|結束)"
+_ALERT_TERM = r"(?:警報|特報|告警|警示|資訊|訊息|消息)"
+_CANCELLATION_PATTERN = re.compile(
+    rf"^(?:已)?{_CANCELLATION_WORD}[^，、。！？；：:\n]{{0,24}}?{_ALERT_TERM}"
+    rf"(?=$|[\s（(，。:：]|第\s*\d+\s*報)"
+    rf"|{_ALERT_TERM}\s*[（(]?\s*(?:已)?{_CANCELLATION_WORD}[）)]?"
+    rf"(?=$|[\s（(，。:：]|第\s*\d+\s*報)"
+)
+_RSS_QUAKE_REPORT_NUMBER = re.compile(r"第\s*([0-9]{1,3})\s*號")
+# CWA's numbered earthquake pages accept a short and a detailed report path.
+_QUAKE_REPORT_PATH = re.compile(
+    r"/zh-tw/earthquake/details/20[0-9]{2}(?:[0-9]{12})?([0-9]{3})/?", re.IGNORECASE
+)
+_INTENSITY_ORDER = {
+    label: rank
+    for rank, label in enumerate(
+        ("0", "1", "2", "3", "4", "5弱", "5強", "6弱", "6強", "7")
+    )
+}
+
+
+def _public_cwa_error(error: BaseException, secrets: Iterable[str]) -> str:
+    """Remove credentials and private URL components from an error message."""
+    summary = str(error).strip() or error.__class__.__name__
+
+    def scrub_url(match: re.Match[str]) -> str:
+        try:
+            parsed = urlsplit(match.group(0))
+        except ValueError:
+            return "[網址已遮罩]"
+        host = parsed.netloc.rsplit("@", 1)[-1]
+        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+
+    summary = re.sub(r"https?://[^\s<>'\"]+", scrub_url, summary, flags=re.I)
+    summary = re.sub(
+        r"(authorization\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^&\s,;]+)",
+        r"\1[已遮罩]",
+        summary,
+        flags=re.I,
+    )
+    for secret in secrets:
+        if secret:
+            summary = summary.replace(str(secret), "[已遮罩]")
+    return summary[:300]
 
 
 class CWAClientError(RuntimeError):
@@ -196,25 +254,11 @@ class CWAAlertBatchError(CWAClientError):
         self.failed_dataset_ids = tuple(dataset_id for dataset_id, _ in ordered_errors)
         self.dataset_errors = MappingProxyType(dict(ordered_errors))
 
-        secret_values = tuple(str(secret) for secret in secrets if str(secret))
-        summaries: dict[str, str] = {}
-        url_pattern = re.compile(r"https?://[^\s<>'\"]+", re.I)
-        authorization_pattern = re.compile(
-            r"(authorization\s*[=:]\s*)(?:\"[^\"]*\"|'[^']*'|[^&\s,;]+)",
-            re.I,
-        )
-        for dataset_id, error in ordered_errors:
-            summary = str(error).strip() or error.__class__.__name__
-
-            def scrub_url(match: re.Match[str]) -> str:
-                parsed = urlsplit(match.group(0))
-                return urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
-
-            summary = url_pattern.sub(scrub_url, summary)
-            summary = authorization_pattern.sub(r"\1[已遮罩]", summary)
-            for secret in secret_values:
-                summary = summary.replace(secret, "[已遮罩]")
-            summaries[dataset_id] = summary[:300]
+        secret_values = tuple(secrets)
+        summaries = {
+            dataset_id: _public_cwa_error(error, secret_values)
+            for dataset_id, error in ordered_errors
+        }
         self.failure_summaries = MappingProxyType(summaries)
 
         details = "；".join(
@@ -304,6 +348,21 @@ class AlertEvent:
     report_image: str = ""
     shakemap_image: str = ""
     tsunami_report: str = ""
+    display_areas: tuple[str, ...] = ()
+    instruction: str = ""
+    # None denotes a legacy event; an empty value explicitly means no issue time.
+    issue_at: str | None = None
+    origin_at: str = ""
+    magnitude: str = ""
+    location: str = ""
+    depth_km: str = ""
+    max_intensity: str = ""
+    official_id_kind: str = ""
+    earthquake_report: str = ""
+    msg_type: str = ""
+    references: tuple[tuple[str, str, str], ...] = ()
+    cap_sender: str = ""
+    reference_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,37 +414,70 @@ def extract_cities(text: str) -> tuple[str, ...]:
 def classify_alert(title: str, description: str = "") -> str:
     """Classify an official alert without rewriting its content."""
 
-    title_text = str(title or "")
-    text = f"{title_text}\n{description or ''}"
+    headline = _RSS_HEADLINE_PREFIX.sub("", str(title or ""), count=1).strip(" ：:")
+    if headline and not _GENERIC_ALERT_HEADLINE.fullmatch(headline):
+        return _classify_alert_text(headline) or CATEGORY_OTHER
+    return _classify_alert_text(str(description or "")) or CATEGORY_OTHER
+
+
+def _classify_alert_text(text: str) -> str | None:
+    """Classify one field, preferring the more specific alert labels."""
     for phrase, category in (
         ("大雷雨即時訊息", CATEGORY_THUNDERSTORM),
         ("颱風強風告警", CATEGORY_TYPHOON_WIND),
         ("山區暴雨警示", CATEGORY_MOUNTAIN_RAIN),
+        ("海嘯警報", CATEGORY_TSUNAMI),
+        ("海嘯消息", CATEGORY_TSUNAMI),
+        ("豪雨特報", CATEGORY_RAIN),
+        ("大雨特報", CATEGORY_RAIN),
     ):
-        if phrase in title_text or (
-            title_text.strip() in {"", "天氣警特報", "即時訊息"}
-            and phrase in str(description or "")
-        ):
+        if phrase in text:
             return category
     if re.search(r"小區域.{0,8}地震|地震小區域", text):
         return CATEGORY_LOCAL_EARTHQUAKE
-    if "地震" in title_text or re.search(r"地震(?:報告|資訊|消息)", text):
-        return CATEGORY_SIGNIFICANT_EARTHQUAKE
     if "海嘯" in text:
         return CATEGORY_TSUNAMI
+    if "地震" in text:
+        return CATEGORY_SIGNIFICANT_EARTHQUAKE
     if re.search(r"颱風|熱帶性低氣壓", text):
         return CATEGORY_TYPHOON
-    if re.search(r"豪雨|大雨|降雨|雨量", title_text):
+    if re.search(r"豪雨|大雨|降雨|雨量", text):
         return CATEGORY_RAIN
-    if re.search(r"強風|風力", title_text):
+    if re.search(r"強風|風力", text):
         return CATEGORY_WIND
+    if re.search(r"高溫|酷熱", text):
+        return CATEGORY_HEAT
+    if re.search(r"低溫|寒冷", text):
+        return CATEGORY_COLD
     if "濃霧" in text:
         return CATEGORY_FOG
-    if re.search(r"高溫|酷熱", title_text):
-        return CATEGORY_HEAT
-    if re.search(r"低溫|寒冷", title_text):
-        return CATEGORY_COLD
-    return CATEGORY_OTHER
+    return None
+
+
+def _is_cancelled_headline(title: str) -> bool:
+    """Match official cancellation wording in a headline, never the body."""
+    headline = _RSS_HEADLINE_PREFIX.sub("", title, count=1)
+    return bool(_CANCELLATION_PATTERN.search(headline))
+
+
+def _rss_quake_report(title: str, link: str, category: str) -> str:
+    """Read a numbered earthquake report from an explicit official label."""
+    if category != CATEGORY_SIGNIFICANT_EARTHQUAKE:
+        return ""
+    if match := _RSS_QUAKE_REPORT_NUMBER.search(title):
+        return match.group(1) if int(match.group(1)) else ""
+    try:
+        parsed = urlsplit(link)
+    except ValueError:
+        return ""
+    if (
+        parsed.scheme == "https"
+        and parsed.netloc.lower() in {"scweb.cwa.gov.tw", "scweb.cwa.gov.tw:443"}
+        and (match := _QUAKE_REPORT_PATH.fullmatch(parsed.path))
+        and match.group(1) != "000"
+    ):
+        return match.group(1)
+    return ""
 
 
 class _PlainTextHTMLParser(HTMLParser):
@@ -543,10 +635,19 @@ def normalize_rss_alerts(items: Iterable[RSSItem]) -> tuple[AlertEvent, ...]:
                 link=item.link,
                 official_id=item.guid or item.link,
                 bulletin_no=bulletin_match.group(1) if bulletin_match else "",
-                is_cancellation=bool(_CANCELLATION_PATTERN.search(combined)),
+                is_cancellation=_is_cancelled_headline(item.title),
                 tsunami_report=tsunami_report_code(item.link, combined)
                 if category == CATEGORY_TSUNAMI
                 else "",
+                issue_at=item.published_at,
+                official_id_kind=(
+                    "rss_guid"
+                    if item.guid and not item.guid.startswith(("https://", "http://"))
+                    else "url"
+                    if item.guid or item.link
+                    else ""
+                ),
+                earthquake_report=_rss_quake_report(item.title, item.link, category),
             )
         )
     return tuple(events)
@@ -889,8 +990,9 @@ def _api_event_records(dataset_id: str, records: Any) -> tuple[Mapping[str, Any]
 
 
 def _iter_cap_records(records: Any) -> Iterable[Mapping[str, Any]]:
-    """Keep each localized CAP info block with its alert envelope."""
+    """Keep localized CAP info and cancellations that carry only references."""
     for record in _iter_mappings(records):
+        has_info = False
         for key, value in record.items():
             if str(key).lower() != "info":
                 continue
@@ -901,8 +1003,9 @@ def _iter_cap_records(records: Any) -> Iterable[Mapping[str, Any]]:
                 if isinstance(info, Mapping)
                 and any(
                     str(field).lower()
-                    in {"headline", "event", "description", "expires"}
-                    for field in info
+                    in {"headline", "event", "description", "instruction"}
+                    and _string_value(text)
+                    for field, text in info.items()
                 )
             )
             localized = tuple(
@@ -912,7 +1015,14 @@ def _iter_cap_records(records: Any) -> Iterable[Mapping[str, Any]]:
             )
             envelope = {field: item for field, item in record.items() if field != key}
             for info in localized or infos:
+                has_info = True
                 yield {**envelope, "info": info}
+        if not has_info and _is_cap_reference_cancellation(record):
+            yield {
+                field: value
+                for field, value in record.items()
+                if str(field).lower() != "info"
+            }
 
 
 def _fixed_category_for_dataset(dataset_id: str) -> str | None:
@@ -929,6 +1039,67 @@ def _fixed_category_for_dataset(dataset_id: str) -> str | None:
         API_DATASETS["mountain_rain"]: CATEGORY_MOUNTAIN_RAIN,
         API_DATASETS["fog"]: CATEGORY_FOG,
     }.get(dataset_id)
+
+
+def _cap_triplet(
+    sender: str, identifier: str, sent: str
+) -> tuple[str, str, str] | None:
+    """Validate a bounded CAP message identity without rewriting it."""
+    if not all(
+        0 < len(value) <= limit
+        and all(not char.isspace() and ord(char) >= 32 for char in value)
+        for value, limit in ((sender, 256), (identifier, 256), (sent, 40))
+    ):
+        return None
+    try:
+        if datetime.fromisoformat(sent).utcoffset() is None:
+            return None
+    except ValueError:
+        return None
+    return sender, identifier, sent
+
+
+def _cap_references(value: Any) -> tuple[tuple[str, str, str], ...]:
+    """Preserve distinct sender, identifier, and sent timestamp triples."""
+    if not isinstance(value, str):
+        return ()
+    references: list[tuple[str, str, str]] = []
+    for reference in value.split(None, 64)[:64]:
+        parts = reference.split(",", 3)
+        if len(parts) != 3:
+            continue
+        triplet = _cap_triplet(*parts)
+        if triplet and triplet not in references:
+            references.append(triplet)
+    return tuple(references)
+
+
+def _is_cap_reference_cancellation(record: Mapping[str, Any]) -> bool:
+    """Require an actual public CAP envelope before accepting a silent cancel."""
+    return (
+        _string_value(record.get("msgType")).lower() == "cancel"
+        and _string_value(record.get("status")).lower() == "actual"
+        and _string_value(record.get("scope")).lower() == "public"
+        and _cap_triplet(
+            _string_value(record.get("sender")),
+            _string_value(record.get("identifier")),
+            _string_value(record.get("sent")),
+        )
+        is not None
+        and bool(_cap_references(record.get("references")))
+    )
+
+
+def _quake_max_intensity(record: Mapping[str, Any]) -> str:
+    """Prefer a stated maximum; otherwise compare known regional grades."""
+    reported = _find_first_value(record, ("MaxIntensity", "MaximumIntensity"))
+    if reported:
+        return reported
+    labels = _collect_values(record, ("AreaIntensity",))
+    grades = [label.removesuffix("級").strip() for label in labels]
+    if not all(grade in _INTENSITY_ORDER for grade in grades):
+        return ""
+    return max(grades, key=_INTENSITY_ORDER.__getitem__, default="")
 
 
 def normalize_api_alerts(
@@ -953,7 +1124,12 @@ def normalize_api_alerts(
     events: list[AlertEvent] = []
     for record in _api_event_records(dataset_id, records):
         cap_info = record.get("info")
-        if isinstance(cap_info, Mapping):
+        msg_type = _string_value(record.get("msgType")).lower()
+        cap_sender = _string_value(record.get("sender"))
+        cap_id = _string_value(record.get("identifier"))
+        if msg_type in {"ack", "error"}:
+            continue
+        if isinstance(cap_info, Mapping) or msg_type or cap_sender:
             status = _find_first_value(record, ("status",)).lower()
             scope = _find_first_value(record, ("scope",)).lower()
             if (status and status != "actual") or (scope and scope != "public"):
@@ -979,16 +1155,26 @@ def normalize_api_alerts(
                 "reportContent",
                 "description",
                 "content",
-                "instruction",
                 "summary",
             ),
         )
-        if not title:
-            title = dataset_description
-        if not title and not description:
+        content_texts = _collect_values(record, ("contentText",))
+        description = "\n".join(
+            dict.fromkeys(text for text in (description, *content_texts) if text)
+        )
+        instruction = _find_first_value(record, ("instruction",))
+        reference_only = not (title or description or instruction) and (
+            _is_cap_reference_cancellation(record)
+        )
+        if not title and not reference_only:
+            title = (
+                _find_first_value(record, ("datasetDescription",))
+                or dataset_description
+            )
+        if not title and not description and not instruction and not reference_only:
             continue
         category = fixed_category or classify_alert(title, description)
-        if not title:
+        if not title and not reference_only:
             title = CATEGORY_LABELS[category]
 
         published = _find_first_value(
@@ -1000,17 +1186,27 @@ def normalize_api_alerts(
             ("effective", "startTime", "OriginTime", "originTime"),
         ) or _find_first_value(cap_info, ("onset",))
         expires = _find_first_value(record, ("expires", "endTime"))
-        official_id = _find_first_value(
-            record,
-            (
-                "EarthquakeNo",
-                "identifier",
-                "eventId",
-                "eventID",
-                "typhoonNo",
-                "reportNo",
-                "id",
-            ),
+        is_earthquake = category in {
+            CATEGORY_SIGNIFICANT_EARTHQUAKE,
+            CATEGORY_LOCAL_EARTHQUAKE,
+        }
+        quake_number = (
+            _find_first_value(record, ("EarthquakeNo",)) if is_earthquake else ""
+        )
+        official_id = (
+            quake_number
+            or cap_id
+            or _find_first_value(
+                record,
+                (
+                    "identifier",
+                    "eventId",
+                    "eventID",
+                    "typhoonNo",
+                    "reportNo",
+                    "id",
+                ),
+            )
         )
         link = _find_first_value(
             record,
@@ -1022,8 +1218,6 @@ def normalize_api_alerts(
         )
         combined = f"{title}\n{description}"
         areas = extract_cities("\n".join(area_texts)) or extract_cities(combined)
-        if not areas and dataset_id == API_DATASETS["weather_warning"]:
-            areas = extract_cities(_find_first_value(record, ("contentText",)))
         bulletin_direct = _find_first_value(
             record,
             ("bulletinNo", "bulletinNumber", "reportNo"),
@@ -1045,17 +1239,44 @@ def normalize_api_alerts(
                 link=link,
                 official_id=official_id,
                 bulletin_no=bulletin_no,
-                is_cancellation=(
-                    _find_first_value(record, ("msgType",)).lower() == "cancel"
-                    or bool(_CANCELLATION_PATTERN.search(combined))
+                is_cancellation=msg_type == "cancel"
+                if msg_type
+                else _is_cancelled_headline(title),
+                display_areas=area_texts if not is_earthquake else (),
+                instruction=instruction,
+                issue_at=published,
+                origin_at=_find_first_value(record, ("OriginTime",))
+                if is_earthquake
+                else "",
+                magnitude=_find_first_value(record, ("MagnitudeValue",))
+                if is_earthquake
+                else "",
+                location=_find_first_value(record, ("Location",))
+                if is_earthquake
+                else "",
+                depth_km=_find_first_value(record, ("FocalDepth",))
+                if is_earthquake
+                else "",
+                max_intensity=_quake_max_intensity(record) if is_earthquake else "",
+                official_id_kind=(
+                    "earthquake"
+                    if quake_number
+                    else "cap"
+                    if cap_id and (msg_type or isinstance(cap_info, Mapping))
+                    else "api"
+                    if official_id
+                    else ""
                 ),
+                earthquake_report=quake_number,
+                msg_type=msg_type,
+                references=_cap_references(record.get("references")),
+                cap_sender=cap_sender,
+                reference_only=reference_only,
                 report_image=_find_first_value(record, ("ReportImageURI",))
-                if category
-                in {CATEGORY_SIGNIFICANT_EARTHQUAKE, CATEGORY_LOCAL_EARTHQUAKE}
+                if is_earthquake
                 else "",
                 shakemap_image=_find_first_value(record, ("ShakemapImageURI",))
-                if category
-                in {CATEGORY_SIGNIFICANT_EARTHQUAKE, CATEGORY_LOCAL_EARTHQUAKE}
+                if is_earthquake
                 else "",
                 tsunami_report=tsunami_report_code(
                     link,
@@ -1102,7 +1323,15 @@ def _parse_cap_file(data: bytes, dataset_id: str) -> tuple[AlertEvent, ...]:
             continue
         record: dict[str, Any] = {
             name: _child_text(alert, name)
-            for name in ("identifier", "sent", "msgType", "status", "scope")
+            for name in (
+                "identifier",
+                "sender",
+                "sent",
+                "msgType",
+                "status",
+                "scope",
+                "references",
+            )
         }
         record["info"] = [
             {
@@ -1384,6 +1613,7 @@ class CWAClient:
         self.timeout_seconds = float(timeout_seconds)
         self.request_attempts = request_attempts
         self._ssl_context = ssl_context or build_cwa_ssl_context()
+        self._api_diagnostic_slots = asyncio.Semaphore(_API_DIAGNOSTIC_CONCURRENCY)
 
     @property
     def session(self) -> aiohttp.ClientSession | None:
@@ -1407,7 +1637,7 @@ class CWAClient:
                 trust_env=True,
                 headers={
                     "Accept-Encoding": "gzip, deflate",
-                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.9",
+                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.10",
                 },
             )
         if self._session.closed:
@@ -1790,54 +2020,70 @@ class CWAClient:
         return normalize_rss_weather(canonical, await self.fetch_rss_items(url))
 
     async def test_api(self) -> Mapping[str, Any]:
-        """Test API connectivity without exposing the authorization code."""
+        """Diagnose each forecast and alert dataset without changing poll state."""
 
         if not self.api_key:
             raise CWAAuthenticationError(401, "尚未設定中央氣象署開放資料授權碼。")
-        datasets = tuple(
-            code for code in ALERT_DATASET_IDS if code in SUPPLEMENTAL_ALERT_DATASET_IDS
+        forecast_id = API_DATASETS["weather"]
+
+        async def probe(dataset_id: str) -> dict[str, Any]:
+            status, count, error = "ok", None, None
+            async with self._api_diagnostic_slots:
+                try:
+                    async with asyncio.timeout(_API_DIAGNOSTIC_TIMEOUT_SECONDS):
+                        if dataset_id == forecast_id:
+                            count = len(await self.fetch_api_weather())
+                        else:
+                            missing: set[str] = set()
+                            events = await self.fetch_api_alert_dataset(
+                                dataset_id, missing_files=missing
+                            )
+                            if dataset_id in missing:
+                                status = "missing"
+                            else:
+                                count = len(events)
+                except TimeoutError:
+                    status, error = "error", "資料集診斷逾時。"
+                except CWAClientError as exc:
+                    status, error = "error", _public_cwa_error(exc, (self.api_key,))
+                except Exception:
+                    status, error = "error", "資料集診斷發生未預期錯誤。"
+            return {
+                "id": dataset_id,
+                "label": _API_DIAGNOSTIC_LABELS[dataset_id],
+                "status": status,
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "count": count,
+                "error": error,
+            }
+
+        results = await asyncio.gather(
+            *(probe(dataset_id) for dataset_id in (forecast_id, *ALERT_DATASET_IDS))
         )
-        missing_files: set[str] = set()
-        forecasts, alerts = await asyncio.gather(
-            self.fetch_api_weather(),
-            self.fetch_api_alerts(datasets, missing_files=missing_files),
-            return_exceptions=True,
+        forecast, *alerts = results
+        count = forecast["count"] or 0
+        weather_detail = (
+            f"縣市預報：{forecast['error']}"
+            if forecast["status"] == "error"
+            else f"已取得 {count} 個縣市預報。"
         )
-        if isinstance(forecasts, BaseException) and not isinstance(
-            forecasts, CWAClientError
-        ):
-            raise forecasts
-        if isinstance(alerts, BaseException) and not isinstance(
-            alerts, CWAAlertBatchError
-        ):
-            raise alerts
-        if isinstance(forecasts, CWAClientError):
-            count = 0
-            weather_detail = f"縣市預報：{forecasts}"
-        else:
-            count = len(forecasts)
-            weather_detail = f"已取得 {count} 個縣市預報。"
-        if isinstance(alerts, CWAAlertBatchError):
-            alert_details = str(alerts)
-            successful_datasets = len(datasets) - len(alerts.failed_dataset_ids)
-        else:
-            available = len(datasets) - len(missing_files)
-            alert_details = f"{available} 個新增警報資料集連線及格式驗證成功。"
-            successful_datasets = len(datasets)
+        successes = sum(row["status"] == "ok" for row in alerts)
+        failures = sum(row["status"] == "error" for row in alerts)
+        missing_files = [row["id"] for row in alerts if row["status"] == "missing"]
+        alert_details = f"{successes} 個警報資料集連線及格式驗證成功。"
+        if failures:
+            alert_details += f"{failures} 個警報資料集查詢失敗。"
         if missing_files:
-            alert_details += (
-                f"\n官方儲存位置暫無檔案：{'、'.join(sorted(missing_files))}。"
-            )
-        ok = not isinstance(forecasts, CWAClientError) or successful_datasets > 0
-        partial = isinstance(forecasts, CWAClientError) or successful_datasets < len(
-            datasets
-        )
+            alert_details += f"\n官方儲存位置暫無檔案：{'、'.join(missing_files)}。"
+        ok = any(row["status"] != "error" for row in results)
+        partial = any(row["status"] == "error" for row in results)
         return {
             "ok": ok,
             "source": "api",
             "message": f"{weather_detail}\n{alert_details}",
             "partial": ok and partial,
             "count": count,
+            "datasets": results,
         }
 
     async def test_rss(self) -> Mapping[str, Any]:

@@ -41,10 +41,18 @@ const ALERT_OPTIONS = [
   ["other", "其他天氣警報"],
 ];
 
+const NATIONAL_ALERT_TYPES = ["significant_earthquake", "local_earthquake", "tsunami", "typhoon"];
+const DATASET_STATUSES = {
+  ok: ["正常", "success"],
+  missing: ["暫無檔案", "neutral"],
+  error: ["失敗", "danger"],
+};
+
 const SOURCE_LABELS = {
   auto: "自動",
   api: "開放資料 API",
   rss: "官方 RSS",
+  mixed: "開放資料 API＋官方 RSS",
   current: "目前設定",
   unavailable: "不可用",
   unknown: "未知",
@@ -71,10 +79,20 @@ const dom = {
   groupFilter: document.getElementById("group-filter"),
   rulesContainer: document.getElementById("rules-container"),
   rulesSummary: document.getElementById("rules-summary"),
+  ruleDialog: document.getElementById("rule-dialog"),
+  ruleEditor: document.getElementById("rule-editor"),
+  ruleTitle: document.getElementById("rule-title"),
+  ruleMeta: document.getElementById("rule-meta"),
+  ruleFeedback: document.getElementById("rule-feedback"),
+  ruleSave: document.getElementById("rule-save"),
+  ruleCancel: document.getElementById("rule-cancel"),
+  ruleClose: document.getElementById("rule-close"),
   sourceTestInput: document.getElementById("source-test-input"),
   sourceTestButton: document.getElementById("source-test-button"),
   sourceDetail: document.getElementById("source-detail"),
   sourceTestResult: document.getElementById("source-test-result"),
+  sourceTestDetails: document.getElementById("source-test-details"),
+  sourceTestDatasets: document.getElementById("source-test-datasets"),
   deliveryGroup: document.getElementById("delivery-group"),
   deliveryFilter: document.getElementById("delivery-filter"),
   deliveryKind: document.getElementById("delivery-kind"),
@@ -100,10 +118,14 @@ const state = {
   deliveryStatus: [],
   cityOptions: CITY_OPTIONS,
   alertOptions: ALERT_OPTIONS,
+  nationalAlertTypes: new Set(NATIONAL_ALERT_TYPES),
   mediaOptions: [],
   groupPage: 0,
   deliveryPage: 0,
-  openGroup: "",
+  draft: null,
+  draftDirty: false,
+  diagnosticId: 0,
+  previewId: 0,
   apiKeyFromEnvironment: false,
   dirty: false,
   busy: false,
@@ -127,6 +149,7 @@ function asArray(value) {
 }
 
 function unwrapPayload(value) {
+  if (value?.status === "error") throw new Error(value.message || "操作失敗。");
   if (value && value.status === "ok" && Object.hasOwn(value, "data")) {
     return value.data;
   }
@@ -160,6 +183,7 @@ function formatTime(value) {
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat("zh-TW", {
+    timeZone: "Asia/Taipei",
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -177,20 +201,25 @@ function setStatusPill(node, text, kind = "neutral") {
 
 function setDirty(value = true) {
   state.dirty = value;
-  dom.saveButton.textContent = value ? "儲存設定 *" : "儲存設定";
+  dom.saveButton.disabled = state.busy || !value;
 }
 
 function setBusy(value) {
   state.busy = value;
   dom.refreshButton.disabled = value;
-  dom.saveButton.disabled = value;
-  document.querySelector(".operations-main").inert = value;
+  dom.saveButton.disabled = value || !state.dirty;
+  dom.enabledInput.disabled = value || !state.settings;
+  document.querySelector(".operations-main").inert = value || !state.settings;
+  dom.ruleEditor.inert = value;
+  dom.ruleSave.disabled = value || !state.draftDirty;
+  dom.ruleCancel.disabled = value;
+  dom.ruleClose.disabled = value;
 }
 
-function showError(message) {
+function showError(message, label = "載入失敗") {
   dom.pageError.textContent = String(message || "發生未知錯誤");
   dom.pageError.hidden = false;
-  setStatusPill(dom.connectionState, "載入失敗", "danger");
+  setStatusPill(dom.connectionState, label, "danger");
 }
 
 function clearError() {
@@ -198,7 +227,13 @@ function clearError() {
   dom.pageError.hidden = true;
 }
 
-function showToast(message) {
+function showToast(message, success = false) {
+  if (dom.ruleDialog.open) {
+    dom.ruleFeedback.className = success ? "rule-notice status-success" : "rule-notice status-warning";
+    dom.ruleFeedback.textContent = String(message);
+    dom.ruleFeedback.hidden = false;
+    return;
+  }
   if (state.toastTimer) window.clearTimeout(state.toastTimer);
   dom.toast.textContent = String(message || "完成");
   dom.toast.hidden = false;
@@ -275,6 +310,8 @@ async function apiPost(endpoint, body = {}) {
 }
 
 function applyState(payload) {
+  if (!payload?.settings) throw new Error("未取得播報設定，請重新整理。");
+  resetDiagnostic();
   state.revision = Number(payload?.revision || payload?.settings?.revision || 0);
   state.settings = normalizeSettings(payload?.settings);
   state.settings.revision = state.revision;
@@ -292,6 +329,9 @@ function applyState(payload) {
           String(label),
         ])
       : ALERT_OPTIONS;
+  state.nationalAlertTypes = new Set(
+    Array.isArray(payload?.national_alert_types) ? payload.national_alert_types : NATIONAL_ALERT_TYPES,
+  );
 
   dom.enabledInput.checked = state.settings.enabled;
   dom.sourceModeInput.value = state.settings.source_mode;
@@ -306,14 +346,20 @@ function applyState(payload) {
     payload?.settings?.api_key_from_environment ??
     false;
   state.apiKeyFromEnvironment = Boolean(keyFromEnvironment);
+  dom.apiKeyInput.disabled = state.apiKeyFromEnvironment;
   dom.clearApiKeyInput.disabled = state.apiKeyFromEnvironment;
   dom.apiKeyState.textContent = keyConfigured
     ? `已設定（尾碼 ${keySuffix}${keyFromEnvironment ? "，來自環境變數" : ""}）`
     : "未設定；自動模式將使用 RSS";
 
+  setDirty(false);
   renderStatus();
   renderSourceDetail();
   renderRules();
+  refreshDeliveryList();
+}
+
+function refreshDeliveryList() {
   const selectedGroup = dom.deliveryGroup.value;
   dom.deliveryGroup.replaceChildren(new Option("所有群組", ""));
   for (const umo of new Set([
@@ -328,7 +374,6 @@ function applyState(payload) {
     dom.deliveryGroup.value = selectedGroup;
   }
   renderDelivery();
-  setDirty(false);
 }
 
 function renderStatus() {
@@ -344,11 +389,14 @@ function renderStatus() {
         : "RSS 模式"
       : sourceLabel(activeSource));
 
-  dom.serviceState.textContent = state.settings.enabled ? "運作中" : "已停用";
+  dom.serviceState.hidden = state.settings.enabled && dom.enabledInput.checked;
+  dom.serviceState.textContent = dom.enabledInput.checked !== state.settings.enabled
+    ? "自動播報開關已變更，請儲存設定後生效。"
+    : "自動播報已關閉。設定群組後，請打開上方的「自動播報」並儲存。";
   dom.activeSource.textContent = activeSourceLabel;
   dom.targetCount.textContent = String(state.targets.length);
   dom.subscriptionCount.textContent = String(enabledRules);
-  dom.revisionLabel.textContent = `版本 ${state.revision}`;
+  dom.revisionLabel.textContent = `設定版本 ${state.revision}`;
 
   const apiError = state.sourceState.last_api_error;
   const rssError = state.sourceState.last_rss_error;
@@ -357,7 +405,7 @@ function renderStatus() {
   } else if (state.sourceState.is_fallback) {
     dom.sourceSummary.textContent = "API 異常，已切換 RSS";
   } else {
-    dom.sourceSummary.textContent = `使用 ${sourceLabel(activeSource)}`;
+    dom.sourceSummary.textContent = apiError || rssError ? "最近有查詢錯誤" : "詳見自動輪詢狀態";
   }
 
   setStatusPill(
@@ -392,6 +440,9 @@ function renderSourceDetail() {
   appendDetail("最近切換", formatTime(source.last_switch_at));
   if (source.last_api_error) appendDetail("API 錯誤", String(source.last_api_error));
   if (source.last_rss_error) appendDetail("RSS 錯誤", String(source.last_rss_error));
+  if (source.last_weather_api_error) appendDetail("天氣 API 錯誤", source.last_weather_api_error);
+  if (source.last_weather_rss_error) appendDetail("天氣 RSS 錯誤", source.last_weather_rss_error);
+  if (source.last_loop_error) appendDetail("排程錯誤", source.last_loop_error);
 }
 
 function createCheckboxGrid(options, selectedValues, onChange) {
@@ -414,26 +465,27 @@ function createCheckboxGrid(options, selectedValues, onChange) {
   return grid;
 }
 
-function createTimeList(subscription) {
+function createTimeList(subscription, onChange) {
   const container = createElement("div", "time-list");
 
   subscription.forecast_times.forEach((time, timeIndex) => {
     const item = createElement("div", "time-item");
     const input = document.createElement("input");
     input.type = "time";
+    input.setAttribute("aria-label", `播報時刻 ${timeIndex + 1}`);
     input.value = time;
     input.disabled = !subscription.forecast_enabled;
     input.addEventListener("input", () => {
       subscription.forecast_times[timeIndex] = input.value;
-      markChanged();
+      onChange();
     });
     const remove = createElement("button", "time-remove", "×");
     remove.type = "button";
     remove.title = "移除時刻";
-    remove.disabled = !subscription.forecast_enabled;
+    remove.setAttribute("aria-label", "移除播報時刻 " + (timeIndex + 1));
     remove.addEventListener("click", () => {
       subscription.forecast_times.splice(timeIndex, 1);
-      markChanged(true);
+      onChange(true);
     });
     item.append(input, remove);
     container.append(item);
@@ -445,8 +497,45 @@ function createTimeList(subscription) {
   return container;
 }
 
+function needsCitiesForAlerts(rule) {
+  return rule.cities.length === 0 &&
+    rule.alert_types.some((type) => !state.nationalAlertTypes.has(type));
+}
+
+function groupReadiness(rule, target) {
+  if (!rule.forecast_enabled && rule.alert_types.length === 0) {
+    return ["尚未設定", "neutral", "請選擇要播報的天氣或災害內容。"];
+  }
+  if (!rule.enabled) return ["未啟用", "neutral", "此群組的播報已停用。"];
+  if (target.available === false) {
+    return ["平台不可用", "warning", target.availability_message || "目前無法主動傳送。"];
+  }
+  if (needsCitiesForAlerts(rule) || (rule.forecast_enabled && !rule.cities.length)) {
+    return ["缺少縣市", "warning", "請選擇縣市以接收地方警報或定時天氣。"];
+  }
+  if (rule.forecast_enabled && !rule.forecast_times.some(Boolean)) {
+    return ["缺少時刻", "warning", "請設定定時天氣的播報時刻。"];
+  }
+  if (!state.settings.enabled) return ["全域未啟用", "warning", "請啟用全域播報並儲存設定。"];
+  if (state.sourceState.active_source === "unavailable") {
+    return ["來源不可用", "warning", "請檢查資料來源設定及授權碼。"];
+  }
+  return ["設定完成", "success", "已符合播報設定；實際結果請看傳送紀錄。"];
+}
+
 function renderRule(subscription, target, onChange) {
   const body = createElement("div", "rule-body");
+  const cityNotice = createElement("p", "rule-notice");
+  cityNotice.setAttribute("role", "status");
+  const updateCityNotice = () => {
+    const missingLocal = needsCitiesForAlerts(subscription);
+    const missingForecast = subscription.forecast_enabled && !subscription.cities.length;
+    cityNotice.hidden = !missingLocal && !missingForecast;
+    cityNotice.textContent = missingForecast
+      ? "定時天氣需要至少一個縣市。"
+      : "尚未選擇縣市，地方警報不會播報。全國性警報不受影響。";
+  };
+  updateCityNotice();
   const header = createElement("div", "rule-toolbar");
   const enabledField = createElement("label", "field field-inline");
   enabledField.append(createElement("span", "", "啟用本群組播報"));
@@ -464,48 +553,58 @@ function renderRule(subscription, target, onChange) {
   const removeButton = createElement("button", "button button-quiet-danger button-small", "移除群組");
   removeButton.type = "button";
   removeButton.addEventListener("click", () => deleteTarget(target));
-  header.append(removeButton);
+  const availability = createElement("span", "metadata-text", target.availability_message || "");
+  header.append(availability);
 
   body.append(header);
 
   const citiesSection = createElement("section", "rule-section");
   const citiesHeading = createElement("div", "rule-section-heading");
   citiesHeading.append(
-    createElement("span", "", "縣市（定時天氣與地方警報）"),
+    createElement("span", "", "播報縣市"),
+    createElement("small", "metadata-text", "用於定時天氣與地方警報"),
   );
   citiesSection.append(citiesHeading);
   citiesSection.append(
     createCheckboxGrid(state.cityOptions, subscription.cities, (values) => {
       subscription.cities = values;
+      updateCityNotice();
       onChange();
     }),
   );
+  citiesSection.append(cityNotice);
   body.append(citiesSection);
 
-  const alertsSection = createElement("section", "rule-section");
+  const alertsSection = createElement("section", "rule-section alert-options");
   const alertsHeading = createElement("div", "rule-section-heading");
   alertsHeading.append(
     createElement("span", "", "災害與警特報"),
   );
   alertsSection.append(alertsHeading);
-  alertsSection.append(
-    createCheckboxGrid(state.alertOptions, subscription.alert_types, (values) => {
-      subscription.alert_types = values;
-      onChange();
-    }),
-  );
+  for (const national of [true, false]) {
+    const options = state.alertOptions.filter(([id]) => state.nationalAlertTypes.has(id) === national);
+    alertsSection.append(
+      createElement("p", "option-label", national ? "全國性警報 · 不限縣市" : "地方警報 · 依縣市篩選"),
+      createCheckboxGrid(options, subscription.alert_types, (values) => {
+        const other = subscription.alert_types.filter((id) => state.nationalAlertTypes.has(id) !== national);
+        subscription.alert_types = [...other, ...values.filter((id) => state.nationalAlertTypes.has(id) === national)];
+        updateCityNotice();
+        onChange();
+      }),
+    );
+  }
   body.append(alertsSection);
 
   const mediaSection = createElement("section", "rule-section");
   mediaSection.append(
-    createElement("div", "rule-section-heading", "官方圖資（隨對應的災害警報傳送）"),
+    createElement("div", "rule-section-heading", "官方圖資"),
+    createElement("p", "option-label", "須同時勾選對應的警報。圖片隨文字傳送，PDF 另發。"),
     createCheckboxGrid(state.mediaOptions, subscription.media_types, (values) => {
       subscription.media_types = values;
       onChange();
     }),
   );
   mediaSection.classList.add("media-options");
-  body.append(mediaSection);
 
   const forecastSection = createElement("section", "rule-section");
   const forecastHeading = createElement("div", "rule-section-heading");
@@ -519,11 +618,17 @@ function renderRule(subscription, target, onChange) {
   addTimeButton.disabled = !subscription.forecast_enabled || subscription.forecast_times.length >= 4;
   addTimeButton.addEventListener("click", () => {
     if (subscription.forecast_times.length >= 4) return;
-    subscription.forecast_times.push("07:30");
+    const nextTime = ["07:30", "18:30", "12:00", "21:00"]
+      .find((time) => !subscription.forecast_times.includes(time));
+    subscription.forecast_times.push(nextTime);
     onChange(true);
   });
   forecastHeading.append(forecastToggle, addTimeButton);
-  forecastSection.append(forecastHeading, createTimeList(subscription));
+  forecastSection.append(
+    forecastHeading,
+    createElement("p", "option-label", "臺灣時間，每天最多四次。"),
+    createTimeList(subscription, onChange),
+  );
   forecastInput.addEventListener("change", () => {
     subscription.forecast_enabled = forecastInput.checked;
     if (subscription.forecast_enabled && subscription.forecast_times.length === 0) {
@@ -531,7 +636,7 @@ function renderRule(subscription, target, onChange) {
     }
     onChange(true);
   });
-  body.append(forecastSection);
+  body.append(forecastSection, mediaSection);
 
   const actions = createElement("div", "rule-actions");
   const weatherPreview = createElement("button", "button button-secondary button-small", "預覽天氣");
@@ -540,94 +645,149 @@ function renderRule(subscription, target, onChange) {
   const alertsPreview = createElement("button", "button button-secondary button-small", "預覽警報");
   alertsPreview.type = "button";
   alertsPreview.addEventListener("click", () => previewSubscription(subscription, "alerts"));
-  const testSend = createElement("button", "button button-primary button-small", "測試發送");
+  const testSend = createElement("button", "button button-secondary button-small", "測試傳送");
   testSend.type = "button";
   testSend.disabled = !targetId(target) || target.available === false;
   testSend.addEventListener("click", () => sendTest(subscription));
   actions.append(weatherPreview, alertsPreview, testSend);
-  body.append(actions);
+  header.append(actions);
+  body.append(removeButton);
 
   return body;
 }
 
 function renderRules() {
   dom.rulesContainer.replaceChildren();
-  const subscriptions = state.settings?.subscriptions || [];
-  const rules = new Map(subscriptions.map((rule) => [rule.target_umo, rule]));
+  const rules = new Map(state.settings.subscriptions.map((rule) => [rule.target_umo, rule]));
   const search = dom.groupSearch.value.trim().toLowerCase();
   const filter = dom.groupFilter.value;
   const matches = state.targets.filter((target) => {
-    const enabled = rules.get(target.target_umo)?.enabled;
-    return (!filter || (filter === "enabled") === Boolean(enabled)) &&
-      [targetLabel(target), target.group_id, target.platform_type, target.platform_id]
-        .some((value) => String(value || "").toLowerCase().includes(search));
+    const rule = rules.get(target.target_umo);
+    if (filter === "attention" && rule && groupReadiness(rule, target)[1] === "success") return false;
+    if (filter === "enabled" && !rule?.enabled) return false;
+    if (filter === "disabled" && rule?.enabled) return false;
+    return [targetLabel(target), target.group_id, target.platform_type, target.platform_id]
+      .some((value) => String(value || "").toLowerCase().includes(search));
   });
   dom.rulesSummary.textContent = `${matches.length}／${state.targets.length} 個群組`;
   const page = listPage("group", matches, 12);
   if (page.length === 0) {
-    dom.rulesContainer.append(emptyState(
-      state.targets.length ? "找不到符合條件的群組" : "請先在群組內輸入 /cwa_register",
-    ));
+    dom.rulesContainer.append(emptyState(state.targets.length
+      ? "找不到符合條件的群組，請調整搜尋或篩選條件。"
+      : "尚未登記群組。請由 AstrBot 管理員在群組內輸入 /cwa_register，再按「重新整理」。"));
     return;
   }
-
   for (const target of page) {
-    const umo = target.target_umo;
-    const rule = rules.get(umo) || defaultSubscription(target);
-    const item = createElement("details", "rule-item");
-    item.name = "broadcast-groups";
-    const summary = createElement("summary", "group-summary");
+    const rule = rules.get(target.target_umo) || defaultSubscription(target);
+    const row = createElement("div", "group-row");
     const info = createElement("div", "group-info");
-    const meta = createElement("div", "metadata-text");
-    info.append(createElement("div", "target-name", targetLabel(target)), meta);
-    const badge = createElement("span", "status-pill");
-    badge.title = String(target.availability_message || "");
-    const updateSummary = () => {
-      meta.textContent = [
-        target.platform_type || target.platform_id,
-        target.group_id,
-        ...rule.cities.slice(0, 2),
-        rule.cities.length > 2 ? `等 ${rule.cities.length} 縣市` : "",
-        rule.alert_types.length ? `${rule.alert_types.length} 種警報` : "",
-        rule.media_types.length ? `${rule.media_types.length} 種圖資` : "",
-      ].filter(Boolean).join(" · ");
-      if (target.available === false) {
-        setStatusPill(badge, "平台不可用", "warning");
-      } else {
-        setStatusPill(badge, rule.enabled ? "已啟用" : "未啟用", rule.enabled ? "success" : "neutral");
-      }
-    };
-    updateSummary();
-    summary.append(info, badge);
-    item.append(summary);
-    const showEditor = () => {
-      if (item.children.length > 1) return;
-      item.append(renderRule(rule, target, (rerender = false) => {
-        if (!rules.has(umo)) {
-          rules.set(umo, rule);
-          state.settings.subscriptions.push(rule);
-        }
-        updateSummary();
-        markChanged(rerender);
-      }));
-    };
-    if (state.openGroup === umo) {
-      item.open = true;
-      showEditor();
+    const name = createElement("div", "target-name", targetLabel(target));
+    name.title = targetLabel(target);
+    info.append(name, createElement("div", "metadata-text", [
+      target.platform_type || target.platform_id, target.group_id,
+    ].filter(Boolean).join(" · ")));
+    const content = createElement("div", "group-content");
+    const summary = [
+      rule.forecast_enabled ? `天氣 ${rule.forecast_times.join("、")}` : "",
+      rule.alert_types.length ? `${rule.alert_types.length} 種警報` : "",
+      rule.media_types.length ? `${rule.media_types.length} 種圖資` : "",
+    ].filter(Boolean);
+    content.append(createElement("div", "", summary.join(" · ") || "請選擇播報內容"));
+    if (rule.cities.length) {
+      const cityNames = rule.cities.slice(0, 3).join("、");
+      content.append(createElement("div", "metadata-text", rule.cities.length > 3
+        ? `${cityNames}等 ${rule.cities.length} 縣市` : cityNames));
     }
-    item.addEventListener("toggle", () => {
-      if (!item.isConnected) return;
-      if (item.open) {
-        state.openGroup = umo;
-        showEditor();
-        for (const other of dom.rulesContainer.querySelectorAll("details[open]")) {
-          if (other !== item) other.open = false;
-        }
-      } else if (state.openGroup === umo) {
-        state.openGroup = "";
-      }
+    const status = createElement("div", "group-status");
+    const badge = createElement("span");
+    const [label, tone, reason] = groupReadiness(rule, target);
+    setStatusPill(badge, label, tone);
+    status.append(badge);
+    if (tone !== "success" && reason) {
+      status.append(createElement("p", "metadata-text", reason));
+    }
+    const edit = createElement("button", "button button-secondary button-small", "編輯");
+    edit.type = "button";
+    edit.setAttribute("aria-label", `編輯${targetLabel(target)}`);
+    edit.addEventListener("click", () => openRule(rule, target));
+    row.append(info, content, status, edit);
+    dom.rulesContainer.append(row);
+  }
+}
+
+function openRule(rule, target) {
+  state.draft = structuredClone(rule);
+  state.draftDirty = false;
+  dom.ruleSave.disabled = true;
+  dom.ruleTitle.textContent = targetLabel(target);
+  dom.ruleMeta.textContent = [target.platform_type || target.platform_id, target.group_id]
+    .filter(Boolean).join(" · ");
+  dom.ruleFeedback.hidden = true;
+  const renderEditor = () => {
+    const offset = dom.ruleEditor.scrollTop;
+    dom.ruleEditor.replaceChildren(renderRule(state.draft, target, (rerender = false) => {
+      state.draftDirty = true;
+      dom.ruleSave.disabled = false;
+      dom.ruleFeedback.hidden = true;
+      if (rerender) renderEditor();
+    }));
+    dom.ruleEditor.scrollTop = offset;
+  };
+  renderEditor();
+  dom.ruleDialog.showModal();
+  dom.ruleEditor.scrollTop = 0;
+}
+
+async function cancelRule() {
+  if (state.busy) return;
+  if (state.draftDirty && !(await requestConfirmation(
+    "放棄群組變更", "這次修改尚未儲存，關閉後會捨棄變更。", "放棄變更",
+  ))) return;
+  dom.ruleDialog.close();
+}
+
+async function saveRule() {
+  if (state.busy || !state.draft) return;
+  const draft = state.draft;
+  const settings = state.settings;
+  const invalid = validateSettings({ ...settings, subscriptions: [draft] });
+  if (invalid) return showToast(invalid);
+  if (draft.enabled && needsCitiesForAlerts(draft) &&
+      !draft.alert_types.some((id) => state.nationalAlertTypes.has(id))) {
+    return showToast("只訂閱地方警報時，請至少選擇一個縣市。");
+  }
+  if (draft.forecast_times.some((time) => !time)) {
+    return showToast("請填入所有播報時刻，或移除空白時刻。");
+  }
+  if (new Set(draft.forecast_times).size !== draft.forecast_times.length) {
+    return showToast("播報時刻不可重複，請調整或移除重複的時刻。");
+  }
+  const subscriptions = [...settings.subscriptions];
+  const index = subscriptions.findIndex((item) => item.target_umo === draft.target_umo);
+  subscriptions[index < 0 ? subscriptions.length : index] = {
+    ...draft, forecast_times: [...draft.forecast_times].sort(),
+  };
+  setBusy(true);
+  try {
+    const result = await apiPost("settings", {
+      revision: state.revision,
+      enabled: settings.enabled,
+      source_mode: settings.source_mode,
+      poll_interval_seconds: settings.poll_interval_seconds,
+      subscriptions,
     });
-    dom.rulesContainer.append(item);
+    if (result?.ok === false) throw new Error(result.message || "群組儲存失敗");
+    state.revision = Number(result?.revision || state.revision + 1);
+    settings.revision = state.revision;
+    settings.subscriptions = subscriptions;
+    dom.ruleDialog.close();
+    renderRules();
+    renderStatus();
+    showToast(state.dirty ? "群組已儲存，其他設定仍待儲存。" : "群組已儲存。");
+  } catch (error) {
+    showToast(error?.message || "群組儲存失敗，請稍後再試。");
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -674,8 +834,11 @@ function renderDelivery() {
   records.forEach((record) => {
     const row = document.createElement("tr");
     const target = findTargetByUmo(record.target_umo);
-    const status = record.status === "success" ? "成功" : "失敗";
-    const statusClass = record.status === "success" ? "status-success" : "status-danger";
+    const [status, statusClass] = record.status === "success"
+      ? ["已交給平台", "status-success"]
+      : record.status === "unconfirmed"
+        ? ["逾時未確認", "status-warning"]
+        : ["失敗", "status-danger"];
     const statusCell = document.createElement("td");
     statusCell.append(createElement("span", `status-pill ${statusClass}`, status));
     const details = createElement("td");
@@ -698,6 +861,7 @@ function renderDelivery() {
 }
 
 async function viewDelivery(record, target) {
+  const id = ++state.previewId;
   dom.previewTitle.textContent = record.title || "傳送紀錄";
   dom.previewMeta.textContent = [
     target ? targetLabel(target) : record.target_umo, formatTime(record.last_attempt_at),
@@ -706,6 +870,7 @@ async function viewDelivery(record, target) {
   dom.previewDialog.showModal();
   try {
     const result = await apiPost("delivery/detail", { id: record.id });
+    if (!dom.previewDialog.open || id !== state.previewId) return;
     if (!result?.record) throw new Error(result?.message || "無法讀取傳送紀錄");
     const detail = result.record;
     const snapshot = detail.content;
@@ -720,7 +885,8 @@ async function viewDelivery(record, target) {
     const chunks = asArray(snapshot.chunks);
     const accepted = detail.status === "success" ? chunks.length : (snapshot.accepted || 0);
     if (snapshot.media_name) {
-      const label = detail.status === "success" ? "已交付附件" : "嘗試傳送的附件";
+      const label = detail.status === "success" ? "已交給平台的附件"
+        : detail.status === "unconfirmed" ? "逾時未確認的附件" : "嘗試傳送的附件";
       dom.previewContent.append(createElement("p", "", `${label}：${snapshot.media_name}`));
     }
     if (!chunks.length && !snapshot.media_name) {
@@ -728,20 +894,22 @@ async function viewDelivery(record, target) {
     }
     chunks.forEach((chunk, index) => {
       if (detail.status !== "success" || chunks.length > 1) {
-        const status = index < accepted ? "已交付平台" : "尚未交付";
+        const status = index < accepted ? "已交給平台"
+          : detail.status === "unconfirmed" && index === accepted ? "逾時未確認" : "尚未交付";
         dom.previewContent.append(createElement("p", "metadata-text", `第 ${index + 1} 段 · ${status}`));
       }
       dom.previewContent.append(createElement("pre", "preview-message", chunk));
     });
   } catch (error) {
-    dom.previewContent.replaceChildren(emptyState(error?.message || String(error)));
+    if (dom.previewDialog.open && id === state.previewId) {
+      dom.previewContent.replaceChildren(emptyState(error?.message || String(error)));
+    }
   }
 }
 
-function markChanged(rerender = false) {
+function markChanged() {
   setDirty(true);
   renderStatus();
-  if (rerender) renderRules();
 }
 
 function buildSettingsPayload() {
@@ -768,8 +936,8 @@ function buildSettingsPayload() {
   };
 
   const apiKey = dom.apiKeyInput.value.trim();
-  if (apiKey) payload.api_key = apiKey;
-  else if (dom.clearApiKeyInput.checked) payload.api_key = "";
+  if (dom.clearApiKeyInput.checked) payload.api_key = "";
+  else if (apiKey) payload.api_key = apiKey;
   return payload;
 }
 
@@ -832,7 +1000,7 @@ async function loadState(force = false) {
 async function saveSettings() {
   if (state.busy) return;
   const payload = buildSettingsPayload();
-  const validationError = validateSettings(payload);
+  const validationError = validateSettings({ ...payload, subscriptions: [] });
   if (validationError) {
     showToast(validationError);
     return;
@@ -845,15 +1013,28 @@ async function saveSettings() {
     const result = await apiPost("settings", payload);
     if (result?.ok === false) throw new Error(result.message || "儲存失敗");
     state.revision = Number(result?.revision || state.revision + 1);
+    state.settings = normalizeSettings({ ...payload, revision: state.revision });
+    dom.apiKeyInput.value = "";
+    dom.clearApiKeyInput.checked = false;
+    dom.apiKeyInput.disabled = state.apiKeyFromEnvironment;
     setDirty(false);
     showToast(result?.message || "設定已儲存");
     setBusy(false);
     await loadState(true);
   } catch (error) {
-    showError(error?.message || error);
+    showError(error?.message || error, "儲存失敗");
   } finally {
     setBusy(false);
   }
+}
+
+function resetDiagnostic() {
+  state.diagnosticId++;
+  dom.sourceTestButton.disabled = false;
+  dom.sourceTestResult.hidden = true;
+  dom.sourceTestDetails.hidden = true;
+  dom.sourceTestDetails.open = false;
+  dom.sourceTestDatasets.replaceChildren();
 }
 
 async function testSource() {
@@ -866,10 +1047,16 @@ async function testSource() {
         state.sourceState.requested_mode === "api"));
   const hasPendingKeyChange =
     dom.apiKeyInput.value.trim() !== "" || dom.clearApiKeyInput.checked;
-  if (testingApi && hasPendingKeyChange) {
+  if (requestedSource === "current" && dom.sourceModeInput.value !== state.settings.source_mode) {
+    showToast("資料來源已變更，請先儲存設定，或指定要測試的來源。");
+    return;
+  }
+  if ((testingApi || requestedSource === "current") && hasPendingKeyChange) {
     showToast("授權碼變更尚未儲存。請先儲存設定，再測試 API。");
     return;
   }
+  resetDiagnostic();
+  const id = state.diagnosticId;
   dom.sourceTestButton.disabled = true;
   dom.sourceTestResult.hidden = false;
   dom.sourceTestResult.textContent = "測試中…";
@@ -877,23 +1064,43 @@ async function testSource() {
     const result = await apiPost("source/test", {
       source: requestedSource,
     });
+    if (id !== state.diagnosticId) return;
+    const datasets = asArray(result?.datasets);
     const details = [
       result?.ok === false ? "失敗" : result?.partial ? "部分可用" : "成功",
       sourceLabel(result?.source),
       result?.latency_ms != null ? `${result.latency_ms} ms` : "",
-      result?.item_count != null ? `${result.item_count} 筆` : "",
+      datasets.length === 0 && result?.item_count != null ? `${result.item_count} 筆` : "",
       result?.message || "",
     ].filter(Boolean);
     dom.sourceTestResult.textContent = details.join(" · ");
+    for (const dataset of datasets) {
+      const [label, tone] = DATASET_STATUSES[dataset.status] || ["未知", "neutral"];
+      const row = createElement("li", "dataset-row");
+      const heading = createElement("div", "dataset-heading");
+      const badge = createElement("span");
+      setStatusPill(badge, label, tone);
+      heading.append(createElement("strong", "", dataset.label || dataset.id), badge);
+      const metadata = [
+        dataset.id,
+        dataset.checked_at ? formatTime(dataset.checked_at) : "",
+        dataset.count != null ? `${dataset.count} 筆` : "",
+      ].filter(Boolean).join(" · ");
+      row.append(heading, createElement("div", "metadata-text", metadata));
+      if (dataset.error) row.append(createElement("div", "cell-error", dataset.error));
+      dom.sourceTestDatasets.append(row);
+    }
+    dom.sourceTestDetails.hidden = datasets.length === 0;
+    dom.sourceTestDetails.open = datasets.some((dataset) => dataset.status === "error");
   } catch (error) {
-    dom.sourceTestResult.textContent = `失敗 · ${error?.message || error}`;
+    if (id === state.diagnosticId) dom.sourceTestResult.textContent = `失敗 · ${error?.message || error}`;
   } finally {
-    dom.sourceTestButton.disabled = false;
+    if (id === state.diagnosticId) dom.sourceTestButton.disabled = false;
   }
 }
 
 async function previewSubscription(subscription, kind) {
-  const city = subscription.cities[0] || undefined;
+  const id = ++state.previewId;
   dom.previewTitle.textContent = kind === "weather" ? "天氣訊息預覽" : "災害警報預覽";
   dom.previewMeta.textContent = "產生中…";
   dom.previewContent.replaceChildren();
@@ -901,23 +1108,31 @@ async function previewSubscription(subscription, kind) {
   try {
     const result = await apiPost("preview", {
       kind,
-      city,
+      rule: {
+        target_umo: subscription.target_umo,
+        cities: subscription.cities,
+        alert_types: subscription.alert_types,
+      },
       source: "current",
     });
+    if (!dom.previewDialog.open || id !== state.previewId) return;
     if (result?.ok === false) throw new Error(result.message || "無法產生預覽");
-    dom.previewMeta.textContent = `${sourceLabel(result?.source)} · ${formatTime(result?.generated_at)}`;
+    dom.previewMeta.textContent = `依目前編輯的規則 · ${sourceLabel(result?.source)} · ${formatTime(result?.generated_at)}`;
     if (result?.warning) {
       dom.previewContent.append(emptyState(result.warning));
     }
     const messages = asArray(result?.messages);
     if (messages.length === 0) {
-      dom.previewContent.append(emptyState("目前沒有可預覽內容"));
+      dom.previewContent.append(emptyState(
+        kind === "alerts" ? "目前沒有符合這個群組設定的警報。" : "目前沒有可預覽的天氣。",
+      ));
       return;
     }
     messages.forEach((message) => {
       dom.previewContent.append(createElement("pre", "preview-message", message));
     });
   } catch (error) {
+    if (!dom.previewDialog.open || id !== state.previewId) return;
     dom.previewMeta.textContent = "預覽失敗";
     dom.previewContent.append(emptyState(error?.message || String(error)));
   }
@@ -925,69 +1140,119 @@ async function previewSubscription(subscription, kind) {
 
 async function sendTest(subscription) {
   const target = findTargetByUmo(subscription.target_umo);
-  if (!target) {
-    showToast("請先選擇有效的已登記群組");
-    return;
-  }
+  if (!target || state.busy) return;
   const accepted = await requestConfirmation(
-    "發送測試訊息",
-    `測試訊息將立即傳送至「${targetLabel(target)}」。`,
-    "確認發送",
+    "傳送測試訊息",
+    `測試訊息將立即傳送至「${targetLabel(target)}」。不會儲存目前的設定。`,
+    "確認傳送",
   );
   if (!accepted) return;
 
+  setBusy(true);
+  showToast("正在傳送測試訊息…");
   try {
     const result = await apiPost("test-send", { target_id: targetId(target) });
-    if (result?.ok === false) {
-      if (!state.dirty) await loadState(true);
-      throw new Error(result.message || "發送失敗");
+    if (result?.delivery_status === "unconfirmed") {
+      showToast(result.message || "測試傳送逾時，請先確認群組是否已收到。");
+    } else {
+      if (result?.ok !== true) throw new Error(result?.message || "傳送失敗");
+      showToast(`${result.message || "測試訊息已交給平台"} · ${formatTime(result.sent_at)}`, true);
     }
-    showToast(`${result?.message || "測試訊息已發送"} · ${formatTime(result?.sent_at)}`);
-    if (!state.dirty) await loadState(true);
   } catch (error) {
-    showToast(`測試發送失敗：${error?.message || error}`);
+    showToast(`測試傳送失敗：${error?.message || error}`);
+  } finally {
+    setBusy(false);
+  }
+  // Never replace settings or advance the revision while a draft is open.
+  try {
+    const latest = await apiGet("state");
+    if (Array.isArray(latest?.delivery_status)) {
+      state.deliveryStatus = latest.delivery_status;
+      refreshDeliveryList();
+    }
+  } catch {
+    dom.deliverySummary.textContent = "未取得最新紀錄，請重新整理。";
   }
 }
 
 async function deleteTarget(target) {
-  if (state.dirty) {
-    showToast("請先儲存或重新整理尚未儲存的設定，再移除群組。");
-    return;
-  }
-  const subscriptions = state.settings.subscriptions.filter(
-    (subscription) => subscription.target_umo === target.target_umo,
-  );
-  const suffix = subscriptions.length
-    ? `\n同時會移除 ${subscriptions.length} 筆關聯播報規則。`
-    : "";
+  if (state.busy) return;
   const accepted = await requestConfirmation(
     "移除已登記群組",
-    `確定移除「${targetLabel(target)}」？${suffix}`,
-    "移除",
+    `確定移除「${targetLabel(target)}」？此群組的播報規則和未儲存的變更也會一併移除。`,
+    "移除群組",
   );
   if (!accepted) return;
 
+  setBusy(true);
   try {
     const result = await apiPost("targets/delete", {
       target_id: targetId(target),
       revision: state.revision,
     });
-    if (result?.ok === false) throw new Error(result.message || "移除失敗");
+    if (result?.ok !== true) throw new Error(result?.message || "移除失敗");
+    state.revision = state.settings.revision = result.revision;
+    state.targets = state.targets.filter((item) => item.target_umo !== target.target_umo);
     state.settings.subscriptions = state.settings.subscriptions.filter(
       (subscription) => subscription.target_umo !== target.target_umo,
     );
-    showToast(result?.message || "群組已移除");
-    await loadState(true);
+    dom.ruleDialog.close();
+    renderRules();
+    renderStatus();
+    refreshDeliveryList();
+    showToast(result.message || "群組已移除");
   } catch (error) {
     showToast(`移除失敗：${error?.message || error}`);
+  } finally {
+    setBusy(false);
   }
 }
 
 function bindEvents() {
+  const tabs = document.querySelectorAll(".page-nav button");
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => {
+      for (const button of tabs) {
+        const active = button === tab;
+        document.getElementById(button.getAttribute("aria-controls")).hidden = !active;
+        if (active) button.setAttribute("aria-current", "page");
+        else button.removeAttribute("aria-current");
+      }
+    });
+  }
+  document.getElementById("register-help").addEventListener("click", () => {
+    dom.previewTitle.textContent = "新增群組";
+    dom.previewMeta.textContent = "請由 AstrBot 管理員在要接收播報的群組操作。";
+    dom.previewContent.replaceChildren(
+      createElement("p", "", "1. 在群組內傳送以下指令。顯示名稱可以省略。"),
+      createElement("pre", "preview-message", "/cwa_register"),
+      createElement("p", "", "2. 收到登記成功的回覆後，回到這裡按「重新整理」。"),
+      createElement("p", "", "3. 按「編輯」，選擇縣市和播報內容，開啟「啟用本群組播報」並按「儲存群組」。"),
+      createElement("p", "", "4. 確認頁首的「自動播報」已開啟。若變更開關，請按「儲存設定」。"),
+    );
+    dom.previewDialog.showModal();
+  });
+  dom.ruleClose.addEventListener("click", cancelRule);
+  dom.ruleCancel.addEventListener("click", cancelRule);
+  dom.ruleSave.addEventListener("click", saveRule);
+  dom.ruleDialog.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    cancelRule();
+  });
+  dom.ruleDialog.addEventListener("close", () => {
+    if (dom.ruleDialog.open) return;
+    state.draft = null;
+    state.draftDirty = false;
+    dom.ruleEditor.replaceChildren();
+  });
   dom.refreshButton.addEventListener("click", () => loadState(false));
   dom.saveButton.addEventListener("click", saveSettings);
+  dom.sourceTestInput.addEventListener("change", resetDiagnostic);
   dom.sourceTestButton.addEventListener("click", testSource);
   dom.previewClose.addEventListener("click", () => dom.previewDialog.close());
+  dom.previewDialog.addEventListener("close", () => {
+    if (!dom.previewDialog.open) state.previewId++;
+  });
   dom.groupSearch.addEventListener("input", () => {
     state.groupPage = 0;
     renderRules();
@@ -1013,25 +1278,39 @@ function bindEvents() {
     });
   }
 
+  dom.enabledInput.addEventListener("input", () => markChanged());
+  dom.clearApiKeyInput.addEventListener("input", () => {
+    dom.apiKeyInput.disabled = state.apiKeyFromEnvironment || dom.clearApiKeyInput.checked;
+  });
   [
-    dom.enabledInput,
     dom.sourceModeInput,
     dom.pollIntervalInput,
     dom.apiKeyInput,
     dom.clearApiKeyInput,
-  ].forEach((input) => input.addEventListener("input", () => markChanged()));
+  ].forEach((input) => input.addEventListener("input", () => {
+    markChanged();
+    if (input !== dom.pollIntervalInput) resetDiagnostic();
+  }));
 
   window.addEventListener("beforeunload", (event) => {
-    if (!state.dirty) return;
+    if (!state.dirty && !state.draftDirty) return;
     event.preventDefault();
     event.returnValue = "";
   });
 }
 
 async function start() {
+  const theme = window.matchMedia?.("(prefers-color-scheme: dark)");
+  if (theme) {
+    const syncTheme = () => document.documentElement.setAttribute(
+      "data-system-theme", theme.matches ? "dark" : "light",
+    );
+    theme.addEventListener("change", syncTheme);
+    syncTheme();
+  }
   bindEvents();
   if (!bridge) {
-    showError("無法連接 AstrBot Plugin Page bridge");
+    showError("無法連接 AstrBot，請從 AstrBot 後台開啟「氣象播報設定」。");
     return;
   }
   try {

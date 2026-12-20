@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
@@ -12,6 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
 from uuid import uuid4
+from weakref import WeakValueDictionary
 
 from astrbot.api import logger, star
 from astrbot.api.event import AstrMessageEvent, filter
@@ -47,6 +48,14 @@ SOURCE_STATE_KEY = "source_state_v1"
 SEEN_EVENTS_KEY = "seen_events_v1"
 DELIVERY_STATUS_KEY = "delivery_status_v1"
 ALERT_MEDIA_TIMEOUT_SECONDS = 6
+PLATFORM_SEND_TIMEOUT_SECONDS = 12
+PLATFORM_SEND_CONCURRENCY = 4
+SEND_UNCONFIRMED = "傳送逾時，尚未確認平台是否收到。"
+SEND_SKIPPED = "設定已變更或警報已失效，停止這次自動傳送。"
+ALERT_RETRY_SECONDS = 60
+ALERT_RETRY_ATTEMPTS = 3
+ALERT_RETRY_WINDOW = timedelta(minutes=10)
+COMPLETE_API_ALERT_POLL_KEY = "last_complete_api_alert_poll_started_at"
 
 
 class CWAAlertPlugin(star.Star):
@@ -68,11 +77,17 @@ class CWAAlertPlugin(star.Star):
         self._client: CWAClient | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._state_lock = asyncio.Lock()
+        self._send_slots = asyncio.Semaphore(PLATFORM_SEND_CONCURRENCY)
+        self._target_locks: WeakValueDictionary[str, asyncio.Lock] = (
+            WeakValueDictionary()
+        )
+        self._runtime_state_lock = asyncio.Lock()
         self._manual_media_targets: set[str] = set()
         self._next_alert_poll_at = 0.0
         self._next_weather_attempt_at = 0.0
         self._started_at = datetime.now(service.TAIPEI_TIMEZONE)
         self._last_loop_error: str | None = None
+        self._loop_errors: dict[str, str] = {}
         self._last_alert_poll_at: str | None = None
         self._register_web_apis()
 
@@ -104,7 +119,7 @@ class CWAAlertPlugin(star.Star):
             )
 
     async def initialize(self) -> None:
-        """Load persisted state and start the single scheduler task."""
+        """Load persisted state and start the scheduler supervisor."""
         if self._poll_task and not self._poll_task.done():
             logger.warning("中央氣象署播報排程已在執行，略過重複啟動。")
             return
@@ -187,31 +202,57 @@ class CWAAlertPlugin(star.Star):
         return Path(get_astrbot_temp_path()) / PLUGIN_NAME
 
     async def _persist_runtime_state(self) -> None:
-        await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
-        await self.put_kv_data(SEEN_EVENTS_KEY, self._seen_events)
-        await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+        async with self._runtime_state_lock:
+            await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+            await self.put_kv_data(SEEN_EVENTS_KEY, self._seen_events)
+            await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+
+    async def _persist_source_state(self) -> None:
+        async with self._runtime_state_lock:
+            await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+
+    async def _persist_delivery_state(self) -> None:
+        async with self._runtime_state_lock:
+            await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
 
     async def _poll_loop(self) -> None:
+        """Supervise two schedulers without making either wait on the other."""
+        async with asyncio.TaskGroup() as group:
+            group.create_task(self._run_schedule("警報輪詢", alerts=True))
+            group.create_task(self._run_schedule("定時天氣", alerts=False))
+
+    async def _run_schedule(self, label: str, *, alerts: bool) -> None:
         while True:
             try:
-                if self._settings.get("enabled"):
-                    monotonic_now = time.monotonic()
-                    if monotonic_now >= self._next_alert_poll_at:
-                        interval = int(
-                            self._settings.get(
-                                "poll_interval_seconds",
-                                service.DEFAULT_POLL_INTERVAL_SECONDS,
-                            )
-                        )
-                        self._next_alert_poll_at = monotonic_now + interval
-                        await self._poll_alerts()
+                if not self._settings.get("enabled"):
+                    self._loop_errors.pop(label, None)
+                elif not alerts:
                     await self._send_due_forecasts()
-                self._last_loop_error = None
-            except asyncio.CancelledError:
-                raise
+                    self._loop_errors.pop(label, None)
+                elif (monotonic_now := time.monotonic()) >= self._next_alert_poll_at:
+                    interval = int(
+                        self._settings.get(
+                            "poll_interval_seconds",
+                            service.DEFAULT_POLL_INTERVAL_SECONDS,
+                        )
+                    )
+                    self._next_alert_poll_at = monotonic_now + interval
+                    await self._poll_alerts()
+                    self._loop_errors.pop(label, None)
             except Exception as exc:
-                self._last_loop_error = self._safe_error(exc)
-                logger.error("中央氣象署播報排程失敗：%s", self._last_loop_error)
+                error = self._safe_error(exc)
+                self._loop_errors[label] = f"{label}：{error}"
+                logger.error("中央氣象署%s排程失敗：%s", label, error)
+            if alerts:
+                try:
+                    if self._settings.get("enabled"):
+                        await self._retry_pending_alerts()
+                    self._loop_errors.pop("警報重試", None)
+                except Exception as exc:
+                    error = self._safe_error(exc)
+                    self._loop_errors["警報重試"] = f"警報重試：{error}"
+                    logger.error("中央氣象署警報重試失敗：%s", error)
+            self._last_loop_error = "\n".join(self._loop_errors.values()) or None
             await asyncio.sleep(15)
 
     async def _poll_alerts(self) -> None:
@@ -219,16 +260,18 @@ class CWAAlertPlugin(star.Star):
         source = decision.active_source
         if source == "unavailable":
             self._source_state["last_api_error"] = decision.reason
-            await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+            await self._persist_source_state()
             return
 
         events: Sequence[AlertEvent] = ()
         partial_events: Sequence[AlertEvent] = ()
         api_error: BaseException | None = None
+        complete_api_poll_started_at: datetime | None = None
         should_try_api = source == "api" or (
             decision.is_fallback and decision.api_key_configured
         )
         if should_try_api:
+            api_poll_started_at = datetime.now(timezone.utc)
             try:
                 events = await self._client_instance().fetch_api_alerts()
             except CWAAlertBatchError as exc:
@@ -265,6 +308,7 @@ class CWAAlertPlugin(star.Star):
                     error=self._safe_error(exc),
                 )
             else:
+                complete_api_poll_started_at = api_poll_started_at
                 self._source_state = service.update_source_state(
                     self._settings,
                     self._source_state,
@@ -312,7 +356,7 @@ class CWAAlertPlugin(star.Star):
                 partial_events = ()
                 source = "api"
             else:
-                await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+                await self._persist_source_state()
                 raise api_error
         elif not should_try_api:
             try:
@@ -325,7 +369,7 @@ class CWAAlertPlugin(star.Star):
                     succeeded=False,
                     error=self._safe_error(exc),
                 )
-                await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+                await self._persist_source_state()
                 raise
             self._source_state = service.update_source_state(
                 self._settings,
@@ -349,10 +393,32 @@ class CWAAlertPlugin(star.Star):
                 or not bool(self._source_state.get(baseline_key))
             )
         )
-        await self._dispatch_alert_events(events, baseline_only=baseline_only)
+        baseline_after = None
+        if (
+            baseline_only
+            and not force_baseline
+            and source == "rss"
+            and previous_source == "api"
+            and decision.requested_mode == "auto"
+            and api_error is not None
+        ):
+            baseline_after = self._parse_datetime(
+                self._source_state.get(COMPLETE_API_ALERT_POLL_KEY)
+            )
+        await self._dispatch_alert_events(
+            events, baseline_only=baseline_only, baseline_after=baseline_after
+        )
         self._source_state[baseline_key] = True
         self._source_state["last_alert_source"] = source
-        self._source_state.pop("force_alert_baseline", None)
+        if self._settings.get("source_mode") == decision.requested_mode:
+            if force_baseline:
+                self._source_state.pop("force_alert_baseline", None)
+                self._source_state.pop(COMPLETE_API_ALERT_POLL_KEY, None)
+            if complete_api_poll_started_at is not None:
+                # A report can be published while the API batch is in flight.
+                self._source_state[COMPLETE_API_ALERT_POLL_KEY] = (
+                    complete_api_poll_started_at.isoformat()
+                )
         await self._persist_runtime_state()
 
     def _record_alert_poll_metadata(self, source: str, event_count: int) -> None:
@@ -370,11 +436,49 @@ class CWAAlertPlugin(star.Star):
             return await client.fetch_rss_alerts()
         raise CWAClientError("目前沒有可用的警報資料來源。")
 
+    def _alert_is_current(
+        self, event: AlertEvent, *, check_expiry: bool = True
+    ) -> bool:
+        """Apply the category-specific freshness and optional expiry checks."""
+        if event.category in {
+            CATEGORY_SIGNIFICANT_EARTHQUAKE,
+            CATEGORY_LOCAL_EARTHQUAKE,
+        }:
+            recent = self._event_is_recent(event, minutes=5)
+        elif event.source == "rss" or (
+            API_DATASETS.get(event.category) in FILE_ALERT_FORMATS
+            and (event.is_cancellation or not self._parse_datetime(event.expires_at))
+        ):
+            recent = self._event_is_recent(event, hours=6)
+        else:
+            recent = True
+        return recent and (
+            not check_expiry
+            or event.is_cancellation
+            or not self._event_is_expired(event)
+        )
+
     async def _dispatch_alert_events(
-        self, events: Sequence[AlertEvent], *, baseline_only: bool
+        self,
+        events: Sequence[AlertEvent],
+        *,
+        baseline_only: bool,
+        baseline_after: datetime | None = None,
     ) -> None:
-        subscriptions = self._settings.get("subscriptions", [])
-        pending_media: dict[str, tuple[AlertEvent, str, list[Mapping[str, Any]]]] = {}
+        if not self._settings.get("enabled"):
+            return
+        replaced = self._retire_replaced_alerts(events)
+        known_keys = {
+            alias: key
+            for key, record in self._seen_events.items()
+            for alias in record.get("identity_keys", ())
+            if isinstance(alias, str) and alias.startswith("event:v2:")
+        }
+        batch_keys = set()
+        queues: dict[
+            str, list[tuple[str, AlertEvent, str, Mapping[str, Any] | None]]
+        ] = {}
+        media_rules: dict[str, list[Mapping[str, Any]]] = {}
         latest_typhoon_update = max(
             (
                 timestamp
@@ -392,47 +496,76 @@ class CWAAlertPlugin(star.Star):
             ),
             default=None,
         )
-        for event in events:
-            fingerprint = service.event_fingerprint(event)
+        for event in sorted(events, key=self._alert_sequence_key):
+            identities = service.event_identity_keys(event)
+            legacy_key = identities[-1]
+            # A legacy content hash cannot distinguish a cancellation or two
+            # different CAP areas in one county. Only migrate it once.
+            legacy = self._seen_events.get(legacy_key, {})
+            fallback = identities[0] if legacy.get("identity_keys") else legacy_key
+            fingerprint = next(
+                (known_keys[key] for key in identities[:-1] if key in known_keys),
+                fallback,
+            )
             existing = self._seen_events.get(fingerprint)
             first_observation = not isinstance(existing, Mapping)
-            dispatchable = not baseline_only
-            is_earthquake = event.category in {
-                CATEGORY_SIGNIFICANT_EARTHQUAKE,
-                CATEGORY_LOCAL_EARTHQUAKE,
-            }
-            currently_eligible = True
-            if is_earthquake:
-                currently_eligible = self._event_is_recent(event, minutes=5)
-            elif event.source == "rss":
-                currently_eligible = self._event_is_recent(event, hours=6)
-            elif API_DATASETS.get(event.category) in FILE_ALERT_FORMATS and (
-                event.is_cancellation or not self._parse_datetime(event.expires_at)
-            ):
-                currently_eligible = self._event_is_recent(event, hours=6)
+            dispatchable = not baseline_only or (
+                baseline_after is not None
+                and event.source == "rss"
+                and event.category in service.ALERT_TYPES
+                and event.category != "other"
+                and (published := self._parse_datetime(event.published_at)) is not None
+                and published > baseline_after
+            )
+            currently_eligible = self._alert_is_current(event, check_expiry=False)
             dispatchable = dispatchable and currently_eligible
 
-            self._seen_events = service.mark_event_seen(self._seen_events, event)
+            self._seen_events = service.mark_event_seen(
+                self._seen_events, event, fingerprint=fingerprint
+            )
             record = dict(self._seen_events.get(fingerprint, {}))
+            aliases = tuple(
+                dict.fromkeys((*record.get("identity_keys", ()), *identities[:-1]))
+            )[-24:]
+            record["identity_keys"] = list(aliases)
+            if official := self._cap_event_key(event):
+                previous_ids = [tuple(item) for item in record.get("official_ids", ())]
+                record["official_ids"] = list(dict.fromkeys((*previous_ids, official)))[
+                    -12:
+                ]
+                if official in replaced:
+                    record["retired"] = True
+            for alias in aliases:
+                known_keys[alias] = fingerprint
             if first_observation:
                 record["dispatchable"] = dispatchable
             self._seen_events[fingerprint] = record
+            if record.get("retired") or event.reference_only:
+                continue
             if not bool(record.get("dispatchable", False)) or not currently_eligible:
                 continue
             if self._event_is_expired(event) and not event.is_cancellation:
                 continue
-            if fingerprint in pending_media:
+            if fingerprint in batch_keys:
+                continue
+            batch_keys.add(fingerprint)
+            if not self._settings.get("enabled"):
                 continue
 
-            matching = service.filter_subscriptions(subscriptions, event)
-            scheduled = []
+            matching = service.filter_subscriptions(
+                self._settings.get("subscriptions", []), event
+            )
             message = service.format_alert_event(event)
             for subscription in matching:
                 target = subscription["target_umo"]
                 previous = self._delivery_status.get(
                     service.delivery_key(fingerprint, target, "text"), {}
                 )
-                if previous.get("status") == "success":
+                # The retry worker resumes the saved text without fetching
+                # attachments that may already belong to a newer bulletin.
+                if previous.get("retry_alert") or not self._alert_attempt_is_due(
+                    previous
+                ):
                     continue
                 media_types = subscription.get("media_types") or ()
                 if (
@@ -455,127 +588,411 @@ class CWAAlertPlugin(star.Star):
                     )
                     and not (previous.get("content") or {}).get("accepted")
                 ):
-                    scheduled.append(subscription)
+                    media_rules.setdefault(fingerprint, []).append(subscription)
+                    rule = subscription
                 else:
-                    await self._deliver_text(
-                        fingerprint,
-                        target,
-                        message,
-                        event.title,
-                        kind=event.category,
-                        refresh=True,
-                    )
-            if scheduled:
-                pending_media[fingerprint] = (event, message, scheduled)
+                    rule = None
+                queues.setdefault(target, []).append(
+                    (fingerprint, event, message, rule)
+                )
 
-        # Groups receiving text only do not wait on additional network requests.
-        for fingerprint, (event, message, scheduled) in pending_media.items():
-            selected = {kind for rule in scheduled for kind in rule["media_types"]}
-            directory = self._temp_directory()
-            try:
-                directory.mkdir(parents=True, exist_ok=True)
-                temp = TemporaryDirectory(dir=directory, prefix="media_")
-            except OSError as exc:
-                logger.warning(
-                    "無法建立中央氣象署圖資暫存目錄：%s", self._safe_error(exc)
-                )
-                for rule in scheduled:
-                    await self._deliver_text(
-                        fingerprint,
-                        rule["target_umo"],
-                        message,
-                        event.title,
-                        kind=event.category,
-                        refresh=True,
+        # Groups progress independently, but an older alert can never overtake
+        # a later update/cancellation in the same group's queue.
+        remaining = {key: len(rules) for key, rules in media_rules.items()}
+        directories: dict[str, TemporaryDirectory] = {}
+        downloads: dict[
+            str, asyncio.Task[dict[str, tuple[Path | None, str | None]]]
+        ] = {}
+        download_slots = asyncio.Semaphore(2)
+
+        def cleanup(fingerprint: str) -> None:
+            temp = directories.pop(fingerprint, None)
+            if temp is not None:
+                try:
+                    temp.cleanup()
+                except OSError as exc:
+                    logger.warning("無法清除氣象圖資暫存：%s", self._safe_error(exc))
+
+        async def prepare_media(
+            fingerprint: str, event: AlertEvent
+        ) -> dict[str, tuple[Path | None, str | None]]:
+            async with download_slots:
+                selected = {
+                    kind
+                    for rule in media_rules[fingerprint]
+                    if self._alert_rule_is_current(
+                        rule["target_umo"], event, media_types=rule["media_types"]
                     )
-                continue
-            with temp:
-                media = await self._collect_alert_media(
-                    event, fingerprint, selected, Path(temp.name), latest_typhoon_update
-                )
-                for rule in scheduled:
-                    target = rule["target_umo"]
-                    chosen = {
-                        kind: result
-                        for kind, result in media.items()
-                        if kind in rule["media_types"]
-                    }
-                    images = [
-                        value
-                        for kind, (value, _) in chosen.items()
-                        if kind != "typhoon_pdf" and isinstance(value, Path)
-                    ]
-                    pdf, _ = chosen.get("typhoon_pdf", (None, None))
-                    pdf_url = STATIC_MEDIA["typhoon_pdf"] if pdf else None
-                    send_file = bool(pdf and self._can_send_pdf(target))
-                    mixed: list[tuple[bool, str | None]] = []
-                    _, error = await self._deliver_text(
+                    for kind in rule["media_types"]
+                }
+                if not selected:
+                    return {}
+                try:
+                    directory = self._temp_directory()
+                    directory.mkdir(parents=True, exist_ok=True)
+                    temp = TemporaryDirectory(dir=directory, prefix="media_")
+                    directories[fingerprint] = temp
+                    return await self._collect_alert_media(
+                        event,
                         fingerprint,
-                        target,
-                        message,
-                        event.title,
-                        kind=event.category,
-                        images=images,
-                        mixed=mixed,
-                        refresh=True,
-                        pdf_url=None if send_file else pdf_url,
+                        selected,
+                        Path(temp.name),
+                        latest_typhoon_update,
                     )
-                    for kind, (value, download_error) in chosen.items():
-                        label = service.MEDIA_LABELS[kind]
-                        content: dict[str, Any] = {
-                            "title": label,
-                            "kind": event.category,
-                        }
-                        attachment_sent = False
-                        attachment_error = download_error
-                        if value and kind == "typhoon_pdf":
-                            text_key = service.delivery_key(fingerprint, target, "text")
-                            first_chunk_sent = bool(
-                                self._delivery_status.get(text_key, {})
-                                .get("content", {})
-                                .get("accepted")
-                            )
-                            if send_file and first_chunk_sent:
-                                (
-                                    attachment_sent,
-                                    attachment_error,
-                                ) = await self._send_pdf(target, value)
-                                content["media_name"] = value.name
-                                if not attachment_sent and pdf_url:
-                                    (
-                                        attachment_sent,
-                                        fallback_error,
-                                    ) = await self._send_text(target, pdf_url)
-                                    if attachment_sent:
-                                        content = {
-                                            "title": label,
-                                            "kind": event.category,
-                                            "chunks": [pdf_url],
-                                        }
-                                    else:
-                                        attachment_error = (
-                                            fallback_error or attachment_error
-                                        )
-                            elif send_file:
-                                attachment_error = error
-                            else:
-                                content["chunks"] = [pdf_url]
-                                attachment_sent = first_chunk_sent
-                                attachment_error = None if attachment_sent else error
-                        elif value:
-                            content["media_name"] = value.name
-                            attachment_sent, attachment_error = (
-                                mixed[0] if mixed else (False, error)
-                            )
-                        self._delivery_status = service.mark_delivery_status(
-                            self._delivery_status,
-                            event_fingerprint_value=fingerprint,
-                            target_umo=target,
-                            part=kind,
-                            succeeded=attachment_sent,
-                            error=attachment_error,
-                            content=content,
+                except Exception as exc:
+                    logger.warning(
+                        "警報圖資處理異常，改送文字：%s", self._safe_error(exc)
+                    )
+                    return {}
+
+        async def deliver_group(target: str) -> None:
+            for fingerprint, event, message, rule in queues[target]:
+                if rule is None:
+                    await self._deliver_alert_text(fingerprint, target, event, message)
+                    continue
+                try:
+                    if not self._alert_rule_is_current(target, event):
+                        continue
+                    if not self._alert_rule_is_current(
+                        target, event, media_types=rule["media_types"]
+                    ):
+                        await self._deliver_alert_text(
+                            fingerprint, target, event, message
                         )
+                        continue
+                    # The first interested group starts a shared download.
+                    task = downloads.get(fingerprint)
+                    if task is None:
+                        task = jobs.create_task(prepare_media(fingerprint, event))
+                        downloads[fingerprint] = task
+                    media = await task
+                    await self._deliver_alert_with_media(
+                        fingerprint, event, message, rule, media
+                    )
+                finally:
+                    remaining[fingerprint] -= 1
+                    if remaining[fingerprint] == 0:
+                        cleanup(fingerprint)
+
+        try:
+            async with asyncio.TaskGroup() as jobs:
+                for target in queues:
+                    jobs.create_task(deliver_group(target))
+        finally:
+            for fingerprint in tuple(directories):
+                cleanup(fingerprint)
+
+    def _alert_sequence_key(self, event: AlertEvent) -> tuple[datetime, bool]:
+        timestamp = self._parse_datetime(
+            event.issue_at or event.published_at or event.effective_at
+        )
+        return timestamp or datetime.min.replace(
+            tzinfo=timezone.utc
+        ), event.is_cancellation
+
+    async def _deliver_alert_with_media(
+        self,
+        fingerprint: str,
+        event: AlertEvent,
+        message: str,
+        rule: Mapping[str, Any],
+        media: Mapping[str, tuple[Path | None, str | None]],
+    ) -> None:
+        """Send one group's selected attachments with or after its alert text."""
+        target = rule["target_umo"]
+        if not self._alert_rule_is_current(target, event):
+            return
+        if not self._alert_rule_is_current(
+            target, event, media_types=rule["media_types"]
+        ):
+            await self._deliver_alert_text(fingerprint, target, event, message)
+            return
+        chosen = {
+            kind: result
+            for kind, result in media.items()
+            if kind in rule["media_types"]
+        }
+        images = [
+            value
+            for kind, (value, _) in chosen.items()
+            if kind != "typhoon_pdf" and isinstance(value, Path)
+        ]
+        pdf, _ = chosen.get("typhoon_pdf", (None, None))
+        pdf_url = STATIC_MEDIA["typhoon_pdf"] if pdf else None
+        send_file = bool(pdf and self._can_send_pdf(target))
+        mixed: list[tuple[bool, str | None]] = []
+
+        def permits_media() -> bool:
+            return self._alert_rule_is_current(
+                target, event, media_types=rule["media_types"]
+            )
+
+        _, error = await self._deliver_alert_text(
+            fingerprint,
+            target,
+            event,
+            message,
+            images=images,
+            mixed=mixed,
+            pdf_url=None if send_file else pdf_url,
+            media_types=rule["media_types"],
+        )
+        if error == SEND_SKIPPED:
+            if self._alert_rule_is_current(target, event):
+                await self._deliver_alert_text(fingerprint, target, event, message)
+            return
+        text_record = self._delivery_status.get(
+            service.delivery_key(fingerprint, target, "text"), {}
+        )
+        first_chunk_sent = bool((text_record.get("content") or {}).get("accepted"))
+        for kind, (value, download_error) in chosen.items():
+            content: dict[str, Any] = {
+                "title": service.MEDIA_LABELS[kind],
+                "kind": event.category,
+            }
+            attachment_sent = False
+            attachment_error = download_error
+            if value and kind == "typhoon_pdf":
+                if send_file and first_chunk_sent:
+                    attachment_sent, attachment_error = await self._send_pdf(
+                        target, value, still_subscribed=permits_media
+                    )
+                    content["media_name"] = value.name
+                    if (
+                        not attachment_sent
+                        and pdf_url
+                        and attachment_error not in {SEND_UNCONFIRMED, SEND_SKIPPED}
+                    ):
+                        attachment_sent, fallback_error = await self._send_text(
+                            target, pdf_url, still_subscribed=permits_media
+                        )
+                        if attachment_sent:
+                            content.pop("media_name", None)
+                            content["chunks"] = [pdf_url]
+                        attachment_error = fallback_error or attachment_error
+                elif send_file:
+                    attachment_error = error
+                else:
+                    content["chunks"] = [pdf_url]
+                    attachment_sent = first_chunk_sent
+                    attachment_error = None if attachment_sent else error
+            elif value:
+                content["media_name"] = value.name
+                attachment_sent, attachment_error = (
+                    mixed[0] if mixed else (False, error)
+                )
+            if attachment_error == SEND_SKIPPED:
+                continue
+            self._delivery_status = service.mark_delivery_status(
+                self._delivery_status,
+                event_fingerprint_value=fingerprint,
+                target_umo=target,
+                part=kind,
+                succeeded=attachment_sent,
+                unconfirmed=attachment_error == SEND_UNCONFIRMED,
+                error=attachment_error,
+                content=content,
+            )
+
+    def _alert_rule_is_current(
+        self,
+        target: str,
+        event: AlertEvent,
+        *,
+        media_types: Sequence[str] | None = None,
+    ) -> bool:
+        """Check still-active settings immediately before an automatic send."""
+        return (
+            bool(self._settings.get("enabled"))
+            and self._alert_is_current(event)
+            and self._is_registered(target)
+            and any(
+                item["target_umo"] == target
+                and service.subscription_accepts_event(item, event)
+                and (media_types is None or item["media_types"] == media_types)
+                for item in self._settings.get("subscriptions", [])
+            )
+        )
+
+    def _alert_attempt_is_due(self, record: Mapping[str, Any]) -> bool:
+        if self._alert_attempt_is_closed(record):
+            return False
+        tried = self._parse_datetime(record.get("last_attempt_at"))
+        return tried is None or datetime.now(timezone.utc) - tried >= timedelta(
+            seconds=ALERT_RETRY_SECONDS
+        )
+
+    def _alert_attempt_is_closed(self, record: Mapping[str, Any]) -> bool:
+        if record.get("retry_closed") or record.get("status") in {
+            "success",
+            "unconfirmed",
+        }:
+            return True
+        if int(record.get("attempts") or 0) >= ALERT_RETRY_ATTEMPTS:
+            return True
+        first = self._parse_datetime(record.get("first_attempt_at"))
+        return (
+            first is not None
+            and datetime.now(timezone.utc) - first >= ALERT_RETRY_WINDOW
+        )
+
+    @classmethod
+    def _cap_key(
+        cls, source: str, sender: str, identifier: str, sent: str | None
+    ) -> tuple[str, str, str, str] | None:
+        timestamp = cls._parse_datetime(sent)
+        if not (sender and identifier and timestamp):
+            return None
+        return (
+            source,
+            sender,
+            identifier,
+            timestamp.astimezone(timezone.utc).isoformat(),
+        )
+
+    @classmethod
+    def _cap_event_key(cls, event: AlertEvent) -> tuple[str, str, str, str] | None:
+        if event.official_id_kind != "cap":
+            return None
+        return cls._cap_key(
+            event.source, event.cap_sender, event.official_id, event.issue_at
+        )
+
+    @classmethod
+    def _replacement_references(
+        cls, events: Sequence[AlertEvent]
+    ) -> set[tuple[str, str, str, str]]:
+        return {
+            key
+            for event in events
+            if event.official_id_kind == "cap"
+            and (event.is_cancellation or event.msg_type == "update")
+            for sender, identifier, sent in event.references
+            if (key := cls._cap_key(event.source, sender, identifier, sent))
+        }
+
+    def _retire_replaced_alerts(
+        self, events: Sequence[AlertEvent]
+    ) -> set[tuple[str, str, str, str]]:
+        """Retire only reports explicitly replaced or cancelled by official references."""
+        replaced = self._replacement_references(events)
+        if not replaced:
+            return replaced
+        for record in self._seen_events.values():
+            if any(tuple(item) in replaced for item in record.get("official_ids", ())):
+                record["retired"] = True
+        return replaced
+
+    async def _deliver_alert_text(
+        self,
+        fingerprint: str,
+        target: str,
+        event: AlertEvent,
+        message: str,
+        *,
+        images: Sequence[Path] = (),
+        mixed: list[tuple[bool, str | None]] | None = None,
+        pdf_url: str | None = None,
+        media_types: Sequence[str] | None = None,
+        retry: bool = False,
+    ) -> tuple[bool, str | None]:
+        key = service.delivery_key(fingerprint, target, "text")
+
+        def permits_send() -> bool:
+            return self._alert_rule_is_current(
+                target, event, media_types=media_types
+            ) and (
+                not retry
+                or not self._alert_attempt_is_closed(self._delivery_status.get(key, {}))
+            )
+
+        succeeded, error = await self._deliver_text(
+            fingerprint,
+            target,
+            message,
+            event.title,
+            kind=event.category,
+            refresh=not retry,
+            images=images,
+            mixed=mixed,
+            pdf_url=pdf_url,
+            still_subscribed=permits_send,
+        )
+        # Only the information needed to recheck age and subscription is
+        # stored; the exact text to resume already lives in the delivery snapshot.
+        record = self._delivery_status.get(key, {})
+        if record and not succeeded and error not in {SEND_UNCONFIRMED, SEND_SKIPPED}:
+            record["retry_alert"] = {
+                name: getattr(event, name)
+                for name in (
+                    "source",
+                    "category",
+                    "title",
+                    "published_at",
+                    "effective_at",
+                    "expires_at",
+                    "areas",
+                    "official_id",
+                    "is_cancellation",
+                )
+            }
+        elif record:
+            record.pop("retry_alert", None)
+            if retry and error == SEND_SKIPPED:
+                record["retry_closed"] = True
+        return succeeded, error
+
+    async def _retry_pending_alerts(self) -> None:
+        """Resume unfinished alert text within its deadline even if it leaves the feed."""
+        if not self._settings.get("enabled"):
+            return
+        pending = []
+        changed = False
+        for record in self._delivery_status.values():
+            raw = record.get("retry_alert")
+            if not isinstance(raw, Mapping):
+                continue
+            fingerprint = record["event_fingerprint"]
+            target = record["target_umo"]
+            try:
+                event = AlertEvent(**raw, description="", link="", bulletin_no="")
+            except TypeError:
+                record.pop("retry_alert", None)
+                record["retry_closed"] = True
+                changed = True
+                continue
+            if (
+                self._seen_events.get(fingerprint, {}).get("retired")
+                or not self._alert_rule_is_current(target, event)
+                or self._alert_attempt_is_closed(record)
+            ):
+                record.pop("retry_alert", None)
+                record["retry_closed"] = True
+                changed = True
+                continue
+            if self._alert_attempt_is_due(record) and (record.get("content") or {}).get(
+                "chunks"
+            ):
+                pending.append((fingerprint, target, event))
+        if pending:
+            # Keep each group's own retry order. Separate groups never await each other's adapter.
+            by_target: dict[str, list[tuple[str, AlertEvent]]] = {}
+            for fingerprint, target, event in reversed(pending):
+                by_target.setdefault(target, []).append((fingerprint, event))
+
+            async def retry_group(
+                target: str, alerts: list[tuple[str, AlertEvent]]
+            ) -> None:
+                for fingerprint, event in alerts:
+                    await self._deliver_alert_text(
+                        fingerprint, target, event, "", retry=True
+                    )
+
+            await asyncio.gather(
+                *(retry_group(target, alerts) for target, alerts in by_target.items())
+            )
+        if pending or changed:
+            await self._persist_runtime_state()
 
     async def _collect_alert_media(
         self,
@@ -710,7 +1127,44 @@ class CWAAlertPlugin(star.Star):
             "satori",
         }
 
-    async def _send_pdf(self, target_umo: str, path: Path) -> tuple[bool, str | None]:
+    async def _platform_send(
+        self,
+        target: str,
+        chain: MessageChain,
+        still_subscribed: Callable[[], bool] | None = None,
+    ) -> tuple[bool, str | None]:
+        """Bound platform calls and serialize sends to the same group."""
+        lock = self._target_locks.setdefault(target, asyncio.Lock())
+        async with lock, self._send_slots:
+            if still_subscribed and not still_subscribed():
+                return False, SEND_SKIPPED
+            try:
+                async with asyncio.timeout(PLATFORM_SEND_TIMEOUT_SECONDS):
+                    if await self.context.send_message(target, chain):
+                        return True, None
+                    return False, "找不到目標所屬的平台實例。"
+            except Exception as exc:
+                message = self._safe_error(exc)
+                # Some adapters wrap QQ/OneBot send timeouts in ActionFailed.
+                if isinstance(exc, TimeoutError) or any(
+                    token in message.lower()
+                    for token in ("timeout", "timed out", "逾時", "超时")
+                ):
+                    logger.warning(
+                        "中央氣象署主動傳送逾時，平台回覆未確認（目標=%s）：%s",
+                        target,
+                        message,
+                    )
+                    return False, SEND_UNCONFIRMED
+                return False, message
+
+    async def _send_pdf(
+        self,
+        target_umo: str,
+        path: Path,
+        *,
+        still_subscribed: Callable[[], bool] | None = None,
+    ) -> tuple[bool, str | None]:
         """Send a validated PDF as its own platform message.
 
         Args:
@@ -726,9 +1180,12 @@ class CWAAlertPlugin(star.Star):
             chain = MessageChain(chain=[File(name=path.name, file=str(path))]).use_t2i(
                 False
             )
-            if not await self.context.send_message(target_umo, chain):
-                return False, "找不到目標所屬的平台實例。"
-            return True, None
+            result = await self._platform_send(target_umo, chain, still_subscribed)
+            if not result[0] and result[1] not in {SEND_UNCONFIRMED, SEND_SKIPPED}:
+                logger.warning(
+                    "中央氣象署 PDF 傳送失敗（目標=%s）：%s", target_umo, result[1]
+                )
+            return result
         except Exception as exc:
             error = self._safe_error(exc)
             logger.warning("中央氣象署 PDF 傳送失敗（目標=%s）：%s", target_umo, error)
@@ -759,48 +1216,105 @@ class CWAAlertPlugin(star.Star):
         cities = sorted(
             {city for subscription, _ in due for city in subscription.get("cities", [])}
         )
-        source, forecasts = await self._fetch_weather_with_fallback(cities)
+        try:
+            source, forecasts = await self._fetch_weather_with_fallback(cities)
+        except Exception:
+            await self._persist_source_state()
+            raise
         forecast_map = {forecast.city: forecast for forecast in forecasts}
-        for subscription, slot in due:
+
+        async def deliver_forecast(
+            subscription: Mapping[str, Any], slot: service.ForecastSlot
+        ) -> None:
+            if not self._forecast_slot_is_current(subscription, slot):
+                return
             requested_cities = list(subscription.get("cities", []))
-            missing_cities = [
-                city for city in requested_cities if city not in forecast_map
-            ]
-            if missing_cities:
-                logger.warning(
-                    "定時天氣播報仍缺少縣市資料，保留時段等待重試：%s",
-                    "、".join(missing_cities),
-                )
-                continue
             selected = [
                 forecast_map[city] for city in requested_cities if city in forecast_map
             ]
             if not selected:
-                continue
-            text = "\n\n".join(
-                service.format_weather_forecast(forecast) for forecast in selected
-            )
+                return
+            missing_cities = [
+                city for city in requested_cities if city not in forecast_map
+            ]
+            text = self._format_group_forecast(selected, missing_cities)
+            target = subscription["target_umo"]
             succeeded, error = await self._deliver_text(
                 slot.key,
-                subscription["target_umo"],
+                target,
                 text,
                 "定時天氣預報",
                 kind="weather",
+                refresh=True,
+                still_subscribed=lambda: self._forecast_slot_is_current(
+                    subscription, slot
+                ),
             )
-            if succeeded:
+            delivery = self._delivery_status.get(
+                service.delivery_key(slot.key, target, "text"), {}
+            )
+            unconfirmed = delivery.get("status") == "unconfirmed"
+            if succeeded or unconfirmed:
                 sent_slots[slot.key] = {
                     "date": slot.date,
                     "time": slot.time,
-                    "source": source,
-                    "sent_at": datetime.now(service.TAIPEI_TIMEZONE).isoformat(
-                        timespec="seconds"
-                    ),
+                    "source": self._weather_source_for(selected) or source,
+                    "status": "sent" if succeeded else "unconfirmed",
+                    "sent_at" if succeeded else "closed_at": datetime.now(
+                        service.TAIPEI_TIMEZONE
+                    ).isoformat(timespec="seconds"),
                 }
-            elif error:
+            elif error and error != SEND_SKIPPED:
                 logger.warning("定時天氣播報失敗：%s", error)
+
+        by_target: dict[str, list[tuple[Mapping[str, Any], service.ForecastSlot]]] = {}
+        for subscription, slot in due:
+            by_target.setdefault(subscription["target_umo"], []).append(
+                (subscription, slot)
+            )
+
+        async def deliver_group(
+            queue: list[tuple[Mapping[str, Any], service.ForecastSlot]],
+        ) -> None:
+            for subscription, slot in sorted(
+                queue, key=lambda item: (item[1].date, item[1].time)
+            ):
+                await deliver_forecast(subscription, slot)
+
+        async with asyncio.TaskGroup() as jobs:
+            for queue in by_target.values():
+                jobs.create_task(deliver_group(queue))
         self._prune_forecast_slots()
-        await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
-        await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+        async with self._runtime_state_lock:
+            await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+            await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+
+    def _forecast_slot_is_current(
+        self, subscription: Mapping[str, Any], slot: service.ForecastSlot
+    ) -> bool:
+        """Check that a queued forecast still matches the live rule and schedule."""
+        target = subscription["target_umo"]
+        if not self._settings.get("enabled") or not self._is_registered(target):
+            return False
+        current_rule = any(
+            item.get("target_umo") == target
+            and item.get("enabled")
+            and item.get("forecast_enabled")
+            and item.get("cities") == subscription.get("cities")
+            and item.get("forecast_times") == subscription.get("forecast_times")
+            for item in self._settings.get("subscriptions", [])
+        )
+        return current_rule and slot in service.due_forecast_slots(subscription, ())
+
+    @staticmethod
+    def _format_group_forecast(
+        forecasts: Sequence[WeatherForecast], missing_cities: Sequence[str] = ()
+    ) -> str:
+        """Format the selected cities in subscription order for delivery or preview."""
+        parts = [service.format_weather_forecast(item) for item in forecasts]
+        if missing_cities:
+            parts.append("暫未取得預報：" + "、".join(missing_cities))
+        return "\n\n".join(parts)
 
     def _prune_forecast_slots(self) -> None:
         slots = self._source_state.get("forecast_slots")
@@ -812,37 +1326,68 @@ class CWAAlertPlugin(star.Star):
         for key, value in slots.items():
             if not isinstance(value, Mapping):
                 continue
-            sent_at = self._parse_datetime(value.get("sent_at"))
+            sent_at = self._parse_datetime(
+                value.get("sent_at") or value.get("closed_at")
+            )
             if sent_at and sent_at.astimezone(service.TAIPEI_TIMEZONE) >= cutoff:
                 retained[str(key)] = dict(value)
         self._source_state["forecast_slots"] = retained
 
+    @staticmethod
+    def _weather_source_for(forecasts: Sequence[WeatherForecast]) -> str:
+        sources = {item.source for item in forecasts}
+        return "mixed" if len(sources) > 1 else next(iter(sources), "")
+
     async def _fetch_weather_with_fallback(
-        self, cities: Sequence[str]
+        self,
+        cities: Sequence[str],
+        *,
+        source: str = "current",
+        record_health: bool = True,
     ) -> tuple[str, Sequence[WeatherForecast]]:
+        """Retain available cities and only request missing ones from RSS in auto mode."""
         decision = service.select_data_source(self._settings, self._source_state)
-        source = decision.active_source
+        use_fallback = source == "current" and decision.requested_mode == "auto"
+        if source == "current":
+            source = decision.active_source
         if source == "unavailable":
             raise CWAClientError(decision.reason)
-        try:
-            forecasts = await self._fetch_weather_source(source, cities)
-            self._record_weather_source_attempt(source, succeeded=True)
-            return source, forecasts
-        except Exception as exc:
-            self._record_weather_source_attempt(
-                source, succeeded=False, error=self._safe_error(exc)
-            )
-            if source == "api" and decision.requested_mode == "auto":
-                try:
-                    forecasts = await self._fetch_weather_source("rss", cities)
-                except Exception as rss_exc:
+        sources = [source, "rss"] if source == "api" and use_fallback else [source]
+        ordered = list(dict.fromkeys(cities))
+        missing = ordered
+        by_city: dict[str, WeatherForecast] = {}
+        for index, provider in enumerate(sources):
+            try:
+                results = await self._fetch_weather_source(
+                    provider, missing, record_city_errors=record_health
+                )
+            except Exception as exc:
+                if record_health:
                     self._record_weather_source_attempt(
-                        "rss", succeeded=False, error=self._safe_error(rss_exc)
+                        provider, succeeded=False, error=self._safe_error(exc)
                     )
+                if not by_city and index == len(sources) - 1:
                     raise
-                self._record_weather_source_attempt("rss", succeeded=True)
-                return "rss", forecasts
-            raise
+                continue
+            by_city.update(
+                (item.city, item) for item in results if item.city in missing
+            )
+            missing = [city for city in ordered if city not in by_city]
+            if record_health:
+                self._record_weather_source_attempt(
+                    provider,
+                    succeeded=not missing,
+                    error="未取得縣市天氣：" + "、".join(missing) if missing else None,
+                )
+            if not missing:
+                break
+        forecasts = tuple(by_city[city] for city in ordered if city in by_city)
+        if not forecasts:
+            raise CWAClientError("暫未取得預報：" + "、".join(ordered))
+        used_source = self._weather_source_for(forecasts)
+        if record_health:
+            self._source_state["last_weather_source"] = used_source
+        return used_source, forecasts
 
     def _record_weather_source_attempt(
         self, source: str, *, succeeded: bool, error: str | None = None
@@ -859,18 +1404,11 @@ class CWAAlertPlugin(star.Star):
             )[:500]
 
     async def _fetch_weather_source(
-        self, source: str, cities: Sequence[str]
+        self, source: str, cities: Sequence[str], *, record_city_errors: bool = True
     ) -> Sequence[WeatherForecast]:
         client = self._client_instance()
         if source == "api":
-            forecasts = await client.fetch_api_weather(cities)
-            returned_cities = {forecast.city for forecast in forecasts}
-            missing_cities = [city for city in cities if city not in returned_cities]
-            if missing_cities:
-                raise CWAClientError(
-                    "開放資料 API 未提供縣市天氣：" + "、".join(missing_cities)
-                )
-            return forecasts
+            return await client.fetch_api_weather(cities)
         if source == "rss":
             selected_cities = list(dict.fromkeys(cities))
             responses = await asyncio.gather(
@@ -886,7 +1424,8 @@ class CWAAlertPlugin(star.Star):
                     city_errors[city] = self._safe_error(result)
                 else:
                     forecasts.append(result)
-            self._source_state["last_weather_rss_city_errors"] = city_errors
+            if record_city_errors:
+                self._source_state["last_weather_rss_city_errors"] = city_errors
             if not forecasts and city_errors:
                 raise CWAClientError(
                     "縣市天氣 RSS 皆無法取得：" + "、".join(city_errors)
@@ -906,9 +1445,14 @@ class CWAAlertPlugin(star.Star):
         mixed: list[tuple[bool, str | None]] | None = None,
         refresh: bool = False,
         pdf_url: str | None = None,
+        still_subscribed: Callable[[], bool] | None = None,
     ) -> tuple[bool, str | None]:
         key = service.delivery_key(fingerprint, target_umo, "text")
         previous = self._delivery_status.get(key, {})
+        if previous.get("status") == "success":
+            return True, None
+        if previous.get("status") == "unconfirmed":
+            return False, SEND_UNCONFIRMED
         snapshot = previous.get("content") or {}
         chunks = snapshot.get("chunks")
         if (refresh and not snapshot.get("accepted")) or not chunks:
@@ -927,13 +1471,17 @@ class CWAAlertPlugin(star.Star):
             accepted=accepted,
             images=images,
             mixed=mixed,
+            still_subscribed=still_subscribed,
         )
+        if error == SEND_SKIPPED and not accepted:
+            return False, error
         self._delivery_status = service.mark_delivery_status(
             self._delivery_status,
             event_fingerprint_value=fingerprint,
             target_umo=target_umo,
             part="text",
             succeeded=succeeded,
+            unconfirmed=error == SEND_UNCONFIRMED,
             error=error,
             content={
                 "title": title,
@@ -953,11 +1501,17 @@ class CWAAlertPlugin(star.Star):
         accepted: list[str] | None = None,
         images: Sequence[Path] = (),
         mixed: list[tuple[bool, str | None]] | None = None,
+        still_subscribed: Callable[[], bool] | None = None,
     ) -> tuple[bool, str | None]:
-        validation_error = self._validate_target_umo(target_umo)
-        if validation_error:
-            return False, validation_error
         try:
+            validation_error = self._validate_target_umo(target_umo)
+            if validation_error:
+                logger.warning(
+                    "中央氣象署主動播報目標不可用（目標=%s）：%s",
+                    target_umo,
+                    validation_error,
+                )
+                return False, validation_error
             chunks = service.split_message(text) if chunks is None else chunks
             offset = len(accepted) if accepted is not None else 0
             for index, chunk in enumerate(chunks[offset:], start=offset):
@@ -967,24 +1521,30 @@ class CWAAlertPlugin(star.Star):
                         chain = MessageChain().message(chunk).use_t2i(False)
                         for path in images:
                             chain.file_image(str(path))
-                        sent = await self.context.send_message(target_umo, chain)
-                        image_error = None if sent else "平台未接受文字與圖片合併訊息。"
+                        sent, image_error = await self._platform_send(
+                            target_umo, chain, still_subscribed
+                        )
                     except Exception as exc:
                         image_error = self._safe_error(exc)
                     if mixed is not None:
                         mixed.append((sent, image_error))
+                    if image_error in {SEND_UNCONFIRMED, SEND_SKIPPED}:
+                        return False, image_error
                     if not sent:
                         logger.warning(
-                            "中央氣象署合併訊息未確認送出，改試純文字（目標=%s）：%s",
+                            "中央氣象署圖文合併傳送失敗，改試純文字（目標=%s）：%s",
                             target_umo,
                             image_error,
                         )
                 if not sent:
-                    sent = await self.context.send_message(
-                        target_umo, MessageChain().message(chunk).use_t2i(False)
+                    sent, error = await self._platform_send(
+                        target_umo,
+                        MessageChain().message(chunk).use_t2i(False),
+                        still_subscribed,
                     )
                 if not sent:
-                    error = "找不到目標所屬的平台實例。"
+                    if error in {SEND_UNCONFIRMED, SEND_SKIPPED}:
+                        return False, error
                     logger.error(
                         "中央氣象署主動文字播報未送出（目標=%s）：%s",
                         target_umo,
@@ -1027,6 +1587,18 @@ class CWAAlertPlugin(star.Star):
         if not metadata.support_proactive_message:
             return "群組目標所屬平台不支援主動訊息。"
         return None
+
+    def _is_registered(self, target: str) -> bool:
+        return any(group.get("target_umo") == target for group in self._groups)
+
+    async def _mark_target_tested(self, target: Mapping[str, Any]) -> str:
+        sent_at = datetime.now(service.TAIPEI_TIMEZONE).isoformat(timespec="seconds")
+        async with self._state_lock:
+            current = next((group for group in self._groups if group is target), None)
+            if current is not None:
+                current["tested_at"] = sent_at
+                await self.put_kv_data(GROUPS_KEY, self._groups)
+        return sent_at
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("cwa_register")
@@ -1182,17 +1754,9 @@ class CWAAlertPlugin(star.Star):
             return
         try:
             _, forecasts = await self._fetch_weather_with_fallback(cities)
-            text = "\n\n".join(
-                service.format_weather_forecast(forecast) for forecast in forecasts
-            )
             returned_cities = {forecast.city for forecast in forecasts}
             missing_cities = [city for city in cities if city not in returned_cities]
-            if missing_cities:
-                text = (
-                    (f"{text}\n\n" if text else "")
-                    + "暫時無法取得以下縣市資料："
-                    + "、".join(missing_cities)
-                )
+            text = self._format_group_forecast(forecasts, missing_cities)
             for chunk in service.split_message(text):
                 await event.send(MessageChain().message(chunk).use_t2i(False))
         except Exception as exc:
@@ -1254,7 +1818,7 @@ class CWAAlertPlugin(star.Star):
             or self._source_state.get("last_weather_rss_error")
         )
         if last_error:
-            lines.append(f"最近錯誤：{last_error}")
+            lines.append("最近有異常，詳細資訊請查看管理頁或 AstrBot 日誌。")
         await event.send(MessageChain().message("\n".join(lines)).use_t2i(False))
 
     @filter.permission_type(filter.PermissionType.ADMIN)
@@ -1283,15 +1847,18 @@ class CWAAlertPlugin(star.Star):
             "【中央氣象署播報測試】\n主動訊息傳送已交由 AstrBot 平台介面處理。",
             "群組測試",
             kind="test",
+            still_subscribed=lambda: self._is_registered(target["target_umo"]),
         )
-        await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+        await self._persist_delivery_state()
         if not succeeded:
-            await event.send(MessageChain().message(f"測試失敗：{error}"))
+            notice = (
+                SEND_UNCONFIRMED
+                if error == SEND_UNCONFIRMED
+                else "測試傳送失敗，請查看管理頁的傳送紀錄。"
+            )
+            await event.send(MessageChain().message(notice))
             return
-        target["tested_at"] = datetime.now(service.TAIPEI_TIMEZONE).isoformat(
-            timespec="seconds"
-        )
-        await self.put_kv_data(GROUPS_KEY, self._groups)
+        await self._mark_target_tested(target)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("cwa_media")
@@ -1458,11 +2025,21 @@ class CWAAlertPlugin(star.Star):
                         url, Path(temp), label, modified_since=modified_since
                     )
                     if kind == "typhoon_pdf":
-                        succeeded, error = await self._send_pdf(target, path)
+                        succeeded, error = await self._send_pdf(
+                            target,
+                            path,
+                            still_subscribed=lambda: self._is_registered(target),
+                        )
                         if succeeded:
                             content["media_name"] = path.name
                             outcomes[kind] = (True, None)
                             notes.append(f"{label}：已另外交付檔案給平台。")
+                        elif error == SEND_SKIPPED:
+                            return
+                        elif error == SEND_UNCONFIRMED:
+                            content["media_name"] = path.name
+                            outcomes[kind] = (False, error)
+                            notes.append(f"{label}：{SEND_UNCONFIRMED}")
                         else:
                             content["chunks"] = [url]
                             notes.extend((f"{label}：{error or '無法傳檔'}", url))
@@ -1493,7 +2070,10 @@ class CWAAlertPlugin(star.Star):
                 kind="test",
                 images=list(images.values()),
                 mixed=mixed,
+                still_subscribed=lambda: self._is_registered(target),
             )
+            if error == SEND_SKIPPED:
+                return
             for kind in images:
                 outcomes[kind] = mixed[0] if mixed else (False, error)
             if "typhoon_pdf" in contents and "typhoon_pdf" not in outcomes:
@@ -1505,10 +2085,11 @@ class CWAAlertPlugin(star.Star):
                     target_umo=target,
                     part=kind,
                     succeeded=part_succeeded,
+                    unconfirmed=part_error == SEND_UNCONFIRMED,
                     error=part_error,
                     content=contents[kind],
                 )
-            await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+            await self._persist_delivery_state()
         if not succeeded:
             raise CWAClientError(error or "查詢結果未能交付平台。")
 
@@ -1520,7 +2101,7 @@ class CWAAlertPlugin(star.Star):
                     **{
                         name: value
                         for name, value in record.items()
-                        if name != "content"
+                        if name not in {"content", "retry_alert", "retry_closed"}
                     },
                     "id": key,
                     "title": (record.get("content") or {}).get("title"),
@@ -1548,6 +2129,7 @@ class CWAAlertPlugin(star.Star):
                 "delivery_status": deliveries,
                 "cities": list(service.OFFICIAL_CITIES),
                 "alert_types": dict(service.ALERT_TYPE_LABELS),
+                "national_alert_types": sorted(service.NATIONAL_ALERT_TYPES),
                 "media_types": dict(service.MEDIA_LABELS),
                 "started_at": self._started_at.isoformat(timespec="seconds"),
             }
@@ -1561,7 +2143,15 @@ class CWAAlertPlugin(star.Star):
         record = self._delivery_status.get(key)
         if not isinstance(record, Mapping):
             return error_response("這筆傳送紀錄已不存在。", status_code=404)
-        return json_response({"record": dict(record)})
+        return json_response(
+            {
+                "record": {
+                    name: value
+                    for name, value in record.items()
+                    if name not in {"retry_alert", "retry_closed"}
+                }
+            }
+        )
 
     async def page_save_settings(self):
         payload = await request.json(default={})
@@ -1584,16 +2174,31 @@ class CWAAlertPlugin(star.Star):
                     known_targets=self._groups,
                     existing_api_key=str(self._settings.get("api_key") or ""),
                 )
+                previous_by_target = {
+                    item["target_umo"]: item for item in self._settings["subscriptions"]
+                }
                 for subscription in normalized["subscriptions"]:
-                    already_enabled = any(
-                        item["target_umo"] == subscription["target_umo"]
-                        and item["enabled"]
-                        for item in self._settings["subscriptions"]
-                    )
+                    previous = previous_by_target.get(subscription["target_umo"])
+                    if subscription["enabled"] and previous != subscription:
+                        if (
+                            not subscription["forecast_enabled"]
+                            and not subscription["alert_types"]
+                        ):
+                            raise service.ValidationError(
+                                "啟用群組前請先選擇播報內容。"
+                            )
+                        if not subscription[
+                            "cities"
+                        ] and not service.NATIONAL_ALERT_TYPES.intersection(
+                            subscription["alert_types"]
+                        ):
+                            raise service.ValidationError(
+                                "只訂閱地方警報時，請至少選擇一個縣市。"
+                            )
                     target_error = self._validate_target_umo(
                         subscription["target_umo"],
                         require_available=subscription["enabled"]
-                        and not already_enabled,
+                        and not (previous and previous["enabled"]),
                     )
                     if target_error:
                         raise service.ValidationError(target_error)
@@ -1605,7 +2210,7 @@ class CWAAlertPlugin(star.Star):
             self._settings = normalized
             self._client_instance().api_key = service.effective_api_key(normalized)
             await self.put_kv_data(SETTINGS_KEY, normalized)
-            await self.put_kv_data(SOURCE_STATE_KEY, self._source_state)
+            await self._persist_source_state()
         return json_response(
             {
                 "ok": True,
@@ -1651,7 +2256,7 @@ class CWAAlertPlugin(star.Star):
         payload = payload if isinstance(payload, Mapping) else {}
         kind = str(payload.get("kind") or "alerts").lower()
         source = str(payload.get("source") or "current").lower()
-        if source == "current":
+        if source == "current" and kind != "weather":
             source = service.select_data_source(
                 self._settings, self._source_state
             ).active_source
@@ -1660,13 +2265,48 @@ class CWAAlertPlugin(star.Star):
         )
         preview_warning = ""
         try:
+            rule = None
+            if "rule" in payload:
+                draft = payload["rule"]
+                if not isinstance(draft, Mapping):
+                    raise service.ValidationError("預覽規則必須是物件。")
+                rule = service.normalize_subscription(
+                    {
+                        "target_umo": draft.get("target_umo"),
+                        "cities": draft.get("cities", []),
+                        "alert_types": draft.get("alert_types", []),
+                        "enabled": True,
+                        "forecast_enabled": False,
+                        "media_types": [],
+                    }
+                )
             if kind == "weather":
-                city = service.normalize_city(payload.get("city"))
-                forecasts = await self._fetch_weather_source(source, [city])
-                messages = [
-                    service.format_weather_forecast(forecast) for forecast in forecasts
-                ]
+                cities = (
+                    rule["cities"]
+                    if rule
+                    else [service.normalize_city(payload.get("city"))]
+                )
+                if not cities:
+                    raise service.ValidationError("請先選擇縣市，再預覽天氣。")
+                source, forecasts = await self._fetch_weather_with_fallback(
+                    cities, source=source, record_health=False
+                )
+                returned_cities = {forecast.city for forecast in forecasts}
+                missing = [city for city in cities if city not in returned_cities]
+                messages = service.split_message(
+                    self._format_group_forecast(forecasts, missing)
+                )
             elif kind == "alerts":
+                if rule and not rule["alert_types"]:
+                    raise service.ValidationError("請先選擇災害類型，再預覽警報。")
+                if (
+                    rule
+                    and not rule["cities"]
+                    and not service.NATIONAL_ALERT_TYPES.intersection(
+                        rule["alert_types"]
+                    )
+                ):
+                    raise service.ValidationError("請先選擇縣市，再預覽地方警報。")
                 try:
                     events = await self._fetch_alert_source(source)
                 except CWAAlertBatchError as exc:
@@ -1678,7 +2318,32 @@ class CWAAlertPlugin(star.Star):
                         raise
                     events = exc.partial_events
                     preview_warning = self._safe_error(exc)
-                messages = [service.format_alert_event(event) for event in events[:5]]
+                seen: set[str] = set()
+                visible: list[AlertEvent] = []
+                replaced = self._replacement_references(events)
+                for event in events:
+                    if (
+                        event.reference_only
+                        or not self._alert_is_current(event)
+                        or (
+                            rule and not service.subscription_accepts_event(rule, event)
+                        )
+                    ):
+                        continue
+                    if self._cap_event_key(event) in replaced:
+                        continue
+                    aliases = service.event_identity_keys(event)[:-1]
+                    duplicate = not seen.isdisjoint(aliases)
+                    seen.update(aliases)
+                    if not duplicate:
+                        visible.append(event)
+                messages = [
+                    message
+                    for event in visible[:5]
+                    for message in service.split_message(
+                        service.format_alert_event(event)
+                    )
+                ]
             else:
                 raise service.ValidationError("預覽類型只支援天氣或警報。")
             return json_response(
@@ -1716,13 +2381,20 @@ class CWAAlertPlugin(star.Star):
             "【中央氣象署播報測試】\n此訊息由外掛管理頁主動傳送。",
             "群組測試",
             kind="test",
+            still_subscribed=lambda: self._is_registered(target["target_umo"]),
         )
-        await self.put_kv_data(DELIVERY_STATUS_KEY, self._delivery_status)
+        await self._persist_delivery_state()
         if not succeeded:
-            return json_response({"ok": False, "message": error or "傳送失敗。"})
-        sent_at = datetime.now(service.TAIPEI_TIMEZONE).isoformat(timespec="seconds")
-        target["tested_at"] = sent_at
-        await self.put_kv_data(GROUPS_KEY, self._groups)
+            return json_response(
+                {
+                    "ok": False,
+                    "message": error or "傳送失敗。",
+                    "delivery_status": "unconfirmed"
+                    if error == SEND_UNCONFIRMED
+                    else "failed",
+                }
+            )
+        sent_at = await self._mark_target_tested(target)
         return json_response(
             {"ok": True, "message": "測試訊息已交由平台介面傳送。", "sent_at": sent_at}
         )

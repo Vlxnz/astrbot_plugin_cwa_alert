@@ -353,6 +353,14 @@ def _subscription(target_umo: str, *alert_types: str) -> dict[str, Any]:
     )
 
 
+def _enable_alerts(plugin: Any) -> None:
+    """Activate the configured rules and register their test targets."""
+    plugin._settings["enabled"] = True
+    plugin._groups = [
+        {"target_umo": rule["target_umo"]} for rule in plugin._settings["subscriptions"]
+    ]
+
+
 def _alert(
     *,
     category: str = "typhoon",
@@ -553,6 +561,70 @@ class LifecycleAndRegistrationTests(unittest.IsolatedAsyncioTestCase):
 class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
     """Validate health transitions and source-specific baselines."""
 
+    async def test_alert_poll_failure_still_attempts_scheduled_weather(self) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._settings["enabled"] = True
+        plugin._poll_alerts = AsyncMock(side_effect=main.CWAClientError("警報測試失敗"))
+        plugin._retry_pending_alerts = AsyncMock()
+        plugin._send_due_forecasts = AsyncMock()
+        with patch.object(main.asyncio, "sleep", side_effect=asyncio.CancelledError):
+            await plugin._poll_loop()
+
+        plugin._poll_alerts.assert_awaited_once()
+        plugin._retry_pending_alerts.assert_awaited_once()
+        plugin._send_due_forecasts.assert_awaited_once()
+        self.assertIn("警報輪詢：警報測試失敗", plugin._last_loop_error)
+
+    async def test_slow_scheduler_does_not_block_other_worker_or_survive_shutdown(self):
+        for blocked in ("_poll_alerts", "_send_due_forecasts"):
+            with self.subTest(blocked=blocked):
+                plugin = main.CWAAlertPlugin(StubContext())
+                plugin._settings["enabled"] = True
+                entered = asyncio.Event()
+                other_started = asyncio.Event()
+                cleaned_up = asyncio.Event()
+
+                async def slow() -> None:
+                    entered.set()
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cleaned_up.set()
+
+                async def other() -> None:
+                    await entered.wait()
+                    other_started.set()
+
+                plugin._poll_alerts = slow if blocked == "_poll_alerts" else other
+                plugin._send_due_forecasts = (
+                    slow if blocked == "_send_due_forecasts" else other
+                )
+                plugin._retry_pending_alerts = AsyncMock()
+                supervisor = asyncio.create_task(plugin._poll_loop())
+                try:
+                    await asyncio.wait_for(other_started.wait(), timeout=1)
+                finally:
+                    supervisor.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await supervisor
+                self.assertTrue(cleaned_up.is_set())
+
+    async def test_weather_and_manual_saves_wait_for_latest_runtime_state(self):
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin.put_kv_data = AsyncMock()
+        async with plugin._runtime_state_lock:
+            source = asyncio.create_task(plugin._persist_source_state())
+            delivery = asyncio.create_task(plugin._persist_delivery_state())
+            await asyncio.sleep(0)
+            plugin.put_kv_data.assert_not_awaited()
+            plugin._source_state = {"last_weather_api_error": "暫時失敗"}
+            plugin._delivery_status = {"test": {"status": "success"}}
+        await asyncio.wait_for(asyncio.gather(source, delivery), timeout=1)
+        plugin.put_kv_data.assert_any_await(main.SOURCE_STATE_KEY, plugin._source_state)
+        plugin.put_kv_data.assert_any_await(
+            main.DELIVERY_STATUS_KEY, plugin._delivery_status
+        )
+
     async def test_three_api_failures_degrade_to_rss(self) -> None:
         plugin = main.CWAAlertPlugin(StubContext())
         plugin._settings = service.default_settings()
@@ -623,6 +695,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
                 "subscriptions": [_subscription(target, "rain")],
             }
         )
+        _enable_alerts(plugin)
         plugin._source_state["active_source"] = "api"
         existing = _alert(
             category="rain",
@@ -651,6 +724,116 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("豪雨特報", sent_text)
         self.assertNotIn("大雨特報", sent_text)
 
+    async def test_automatic_rss_switch_sends_only_fresh_comparable_alerts(
+        self,
+    ) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._settings.update(
+            {
+                "source_mode": "auto",
+                "api_key": "test-key",
+                "subscriptions": [
+                    _subscription(
+                        "qq:group:100", "rain", "other", "significant_earthquake"
+                    )
+                ],
+            }
+        )
+        _enable_alerts(plugin)
+        now = datetime.now(timezone.utc)
+        checkpoint = now - timedelta(minutes=10)
+        already_sent = replace(
+            _alert(category="rain", title="已播報大雨特報"),
+            published_at=(checkpoint + timedelta(seconds=1)).isoformat(),
+        )
+        rss_alerts = (
+            replace(already_sent, source="rss", official_id="rss-duplicate"),
+            _alert(category="rain", title="降級期間豪雨特報", source="rss"),
+            replace(
+                _alert(category="rain", title="既有大雨特報", source="rss"),
+                published_at=(checkpoint - timedelta(seconds=1)).isoformat(),
+            ),
+            _alert(category="other", title="類型不明的特報", source="rss"),
+            replace(
+                _alert(category="rain", title="時間不明的特報", source="rss"),
+                published_at="",
+            ),
+            replace(
+                _alert(
+                    category="significant_earthquake", title="較早的地震", source="rss"
+                ),
+                published_at=(checkpoint + timedelta(seconds=1)).isoformat(),
+            ),
+            replace(
+                _alert(category="rain", title="已到期大雨特報", source="rss"),
+                expires_at=(now - timedelta(seconds=1)).isoformat(),
+            ),
+        )
+        plugin._client = SimpleNamespace(
+            api_key="",
+            fetch_api_alerts=AsyncMock(
+                side_effect=[
+                    (already_sent,),
+                    *[main.CWAClientError("API 測試失敗")] * 4,
+                ]
+            ),
+            fetch_rss_alerts=AsyncMock(return_value=rss_alerts),
+        )
+        plugin._send_text = AsyncMock(return_value=(True, None))
+        with patch.object(main, "datetime", wraps=datetime) as clock:
+            clock.now.return_value = checkpoint
+            await plugin._poll_alerts()
+        plugin._send_text.assert_awaited_once()
+        self.assertEqual(
+            plugin._source_state[main.COMPLETE_API_ALERT_POLL_KEY],
+            checkpoint.isoformat(),
+        )
+        plugin._send_text.reset_mock()
+
+        for _ in range(2):
+            with self.assertRaises(main.CWAClientError):
+                await plugin._poll_alerts()
+        await plugin._poll_alerts()
+        await plugin._poll_alerts()
+
+        plugin._send_text.assert_awaited_once()
+        self.assertIn("降級期間豪雨特報", plugin._send_text.await_args.args[1])
+        self.assertEqual(
+            plugin._source_state[main.COMPLETE_API_ALERT_POLL_KEY],
+            checkpoint.isoformat(),
+        )
+
+    async def test_manual_baseline_discards_an_old_api_poll_checkpoint(self) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._settings.update(
+            {
+                "source_mode": "auto",
+                "api_key": "test-key",
+                "subscriptions": [_subscription("qq:group:100", "rain")],
+            }
+        )
+        _enable_alerts(plugin)
+        plugin._source_state.update(
+            {
+                "api_consecutive_failures": 2,
+                "last_alert_source": "api",
+                "force_alert_baseline": True,
+                main.COMPLETE_API_ALERT_POLL_KEY: (
+                    datetime.now(timezone.utc) - timedelta(minutes=3)
+                ).isoformat(),
+            }
+        )
+        client = SourceClient()
+        client.rss_results = [[_alert(category="rain", title="豪雨特報", source="rss")]]
+        plugin._client = client
+        plugin._send_text = AsyncMock(return_value=(True, None))
+
+        await plugin._poll_alerts()
+
+        plugin._send_text.assert_not_awaited()
+        self.assertTrue(plugin._source_state["rss_alerts_baselined"])
+        self.assertNotIn(main.COMPLETE_API_ALERT_POLL_KEY, plugin._source_state)
+
     async def test_partial_api_batch_delivers_successes_and_keeps_failure_state(
         self,
     ) -> None:
@@ -664,6 +847,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
                 "subscriptions": [_subscription(target, "rain")],
             }
         )
+        _enable_alerts(plugin)
         available = _alert(
             category="rain",
             title="豪雨特報",
@@ -700,6 +884,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
                 "subscriptions": [_subscription(target, "rain")],
             }
         )
+        _enable_alerts(plugin)
         plugin._source_state.update(
             {
                 "api_consecutive_failures": 2,
@@ -751,7 +936,10 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
                 "subscriptions": [_subscription(target, "rain")],
             }
         )
+        _enable_alerts(plugin)
         plugin._source_state["api_consecutive_failures"] = 2
+        checkpoint = (datetime.now(timezone.utc) - timedelta(minutes=4)).isoformat()
+        plugin._source_state[main.COMPLETE_API_ALERT_POLL_KEY] = checkpoint
         available = _alert(category="rain", title="豪雨特報", source="api")
         batch_error = main.CWAAlertBatchError(
             (available,),
@@ -771,6 +959,9 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(plugin._source_state["api_available"])
         self.assertEqual(plugin._source_state["api_consecutive_failures"], 0)
         self.assertIn("W-C0033-007", plugin._source_state["last_api_error"])
+        self.assertEqual(
+            plugin._source_state[main.COMPLETE_API_ALERT_POLL_KEY], checkpoint
+        )
 
     async def test_rss_weather_fetches_cities_concurrently_and_keeps_successes(
         self,
@@ -828,7 +1019,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(plugin._source_state["api_consecutive_failures"], 2)
         self.assertFalse(plugin._source_state["api_available"])
 
-    async def test_missing_api_city_uses_rss_for_the_weather_request(self) -> None:
+    async def test_missing_api_city_uses_rss_for_the_missing_city_only(self) -> None:
         plugin = main.CWAAlertPlugin(StubContext())
         plugin._settings = service.default_settings()
         plugin._settings.update({"source_mode": "auto", "api_key": "test-key"})
@@ -841,18 +1032,105 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
             fetch_api_weather=AsyncMock(
                 return_value=(_forecast("臺北市", source="api"),)
             ),
-            fetch_rss_weather=fetch_rss_weather,
+            fetch_rss_weather=AsyncMock(side_effect=fetch_rss_weather),
         )
 
         source, forecasts = await plugin._fetch_weather_with_fallback(
             ["臺北市", "新北市"]
         )
 
-        self.assertEqual(source, "rss")
+        self.assertEqual(source, "mixed")
+        plugin._client.fetch_rss_weather.assert_awaited_once_with("新北市")
         self.assertEqual(
             [forecast.city for forecast in forecasts], ["臺北市", "新北市"]
         )
         self.assertIn("新北市", plugin._source_state["last_weather_api_error"])
+
+    async def test_api_partial_results_survive_missing_rss_or_api_only_mode(self):
+        for mode in ("auto", "api"):
+            with self.subTest(mode=mode):
+                plugin = main.CWAAlertPlugin(StubContext())
+                plugin._settings.update({"source_mode": mode, "api_key": "test-key"})
+                north = _forecast("臺北市", source="api")
+                plugin._client = SimpleNamespace(
+                    api_key="",
+                    fetch_api_weather=AsyncMock(return_value=(north,)),
+                    fetch_rss_weather=AsyncMock(side_effect=TimeoutError()),
+                )
+                source, forecasts = await plugin._fetch_weather_with_fallback(
+                    ["花蓮縣", "臺北市"]
+                )
+                self.assertEqual((source, forecasts), ("api", (north,)))
+                if mode == "auto":
+                    plugin._client.fetch_rss_weather.assert_awaited_once_with("花蓮縣")
+                else:
+                    plugin._client.fetch_rss_weather.assert_not_awaited()
+                self.assertIn("花蓮縣", plugin._source_state["last_weather_api_error"])
+
+    async def test_missing_city_announced_once_and_unconfirmed_slot_closed(self):
+        target = "qq:group:100"
+        rule = dict(
+            _subscription(target),
+            cities=["臺北市", "高雄市"],
+            forecast_enabled=True,
+            forecast_times=["07:30"],
+        )
+        slot = service.ForecastSlot("2026-12-20", "07:30", "slot:group")
+        for status in ("success", "unconfirmed"):
+            with self.subTest(status=status):
+                plugin = main.CWAAlertPlugin(StubContext())
+                plugin._groups = [{"target_umo": target}]
+                plugin._settings.update({"enabled": True, "subscriptions": [rule]})
+                plugin._fetch_weather_with_fallback = AsyncMock(
+                    return_value=("api", (_forecast("臺北市", source="api"),))
+                )
+                plugin._deliver_text = AsyncMock(
+                    return_value=(status == "success", None)
+                )
+                key = service.delivery_key(slot.key, target, "text")
+                plugin._delivery_status[key] = {"status": status}
+                with patch.object(service, "due_forecast_slots", return_value=[slot]):
+                    await plugin._send_due_forecasts()
+                plugin._deliver_text.assert_awaited_once()
+                message = plugin._deliver_text.await_args.args[2]
+                self.assertIn("臺北市", message)
+                self.assertIn("暫未取得預報：高雄市", message)
+                closed = plugin._source_state["forecast_slots"][slot.key]
+                self.assertEqual("sent_at" in closed, status == "success")
+                self.assertEqual("closed_at" in closed, status == "unconfirmed")
+                callback = plugin._deliver_text.await_args.kwargs["still_subscribed"]
+                with patch.object(service, "due_forecast_slots", return_value=[slot]):
+                    self.assertTrue(callback())
+                plugin._settings["enabled"] = False
+                self.assertFalse(callback())
+
+    async def test_auto_forecast_rechecks_rule_after_weather_fetch(self):
+        target = "qq:group:100"
+        rule = dict(_subscription(target), forecast_enabled=True)
+        slot = service.ForecastSlot("2026-12-20", "07:30", "slot:group")
+        for change in ("disabled", "removed", "edited"):
+            with self.subTest(change=change):
+                plugin = main.CWAAlertPlugin(StubContext())
+                plugin._groups = [{"target_umo": target}]
+                plugin._settings.update({"enabled": True, "subscriptions": [rule]})
+
+                async def fetch(cities):
+                    if change == "removed":
+                        plugin._groups = []
+                    elif change == "disabled":
+                        plugin._settings["enabled"] = False
+                    else:
+                        plugin._settings["subscriptions"] = [
+                            dict(rule, cities=["高雄市"])
+                        ]
+                    return "rss", (_forecast(cities[0]),)
+
+                plugin._fetch_weather_with_fallback = fetch
+                plugin._deliver_text = AsyncMock()
+                with patch.object(service, "due_forecast_slots", return_value=[slot]):
+                    await plugin._send_due_forecasts()
+                plugin._deliver_text.assert_not_awaited()
+                self.assertEqual(plugin._source_state["forecast_slots"], {})
 
     async def test_failed_city_does_not_block_other_scheduled_group(self) -> None:
         successful_target = "qq:group:success"
@@ -877,6 +1155,11 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         )
         plugin = main.CWAAlertPlugin(StubContext())
         plugin._settings = service.default_settings()
+        plugin._settings["enabled"] = True
+        plugin._groups = [
+            {"target_umo": successful_target},
+            {"target_umo": waiting_target},
+        ]
         plugin._settings["subscriptions"] = [successful_rule, waiting_rule]
         plugin._fetch_weather_with_fallback = AsyncMock(
             return_value=("rss", (_forecast("新北市"),))
@@ -904,6 +1187,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         plugin._settings["subscriptions"] = [
             _subscription(target, "significant_earthquake")
         ]
+        _enable_alerts(plugin)
         old_timestamp = (
             datetime.now(timezone.utc) - main.timedelta(minutes=10)
         ).isoformat()
@@ -1142,6 +1426,8 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
             _subscription(text_only, "tsunami"),
         ]
 
+        _enable_alerts(plugin)
+
         async def download(url: str, directory: Path, name: str, **kwargs: Any) -> Path:
             self.assertIsNone(kwargs["modified_since"])
             path = directory / (name + Path(url).suffix)
@@ -1167,10 +1453,22 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
             media.await_args.args[0],
             main.tsunami_media_urls("11500802")["tsunami_bulletin"],
         )
-        self.assertEqual(
-            [(umo, len(message.parts)) for umo, message in context.sent],
-            [(text_only, 1), (selected, 1), (text_only, 1), (selected, 2)],
-        )
+        self.assertEqual(len(context.sent), 4)
+        for target in (text_only, selected):
+            messages = [chain for umo, chain in context.sent if umo == target]
+            self.assertEqual(len(messages), 2)
+            for report in (event, unmatched):
+                (message,) = [
+                    chain
+                    for chain in messages
+                    if chain.parts[0] == ("text", service.format_alert_event(report))
+                ]
+                expected = (
+                    ["text", "image"]
+                    if target == selected and report is event
+                    else ["text"]
+                )
+                self.assertEqual([part for part, _ in message.parts], expected)
 
     async def test_rain_images_share_one_message_and_are_never_backfilled(self) -> None:
         context = StubContext()
@@ -1184,6 +1482,7 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
             },
             {**_subscription(text_only, "rain"), "media_types": []},
         ]
+        _enable_alerts(plugin)
         event = _alert(category="rain", title="大雨特報")
 
         async def download(url: str, directory: Path, name: str, **kwargs: Any) -> Path:
@@ -1232,6 +1531,7 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
                 "media_types": ["typhoon_bulletin"],
             },
         ]
+        _enable_alerts(plugin)
         event = _alert(title="颱風")
         site_time = datetime.fromisoformat(event.published_at).astimezone(
             service.TAIPEI_TIMEZONE
@@ -1260,18 +1560,19 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
                 baseline_only=False,
             )
         self.assertEqual(plugin._client.download_official_media.await_count, 2)
-        self.assertEqual(
-            [umo for umo, _ in context.sent],
-            [target, target, link_only, image_only, target, link_only, image_only],
-        )
+        self.assertEqual(len(context.sent), 7)
         pdf = main.STATIC_MEDIA["typhoon_pdf"]
-        for index in (0, 2, 3):
-            parts = context.sent[index][1].parts
+        for group in (target, link_only, image_only):
+            messages = [chain for umo, chain in context.sent if umo == group]
+            self.assertEqual(len(messages), 3 if group == target else 2)
+            parts = messages[0].parts
             self.assertEqual([kind for kind, _ in parts], ["text", "image"])
-            self.assertEqual(pdf in parts[0][1], index == 2)
-        self.assertTrue(context.sent[1][1].chain[0].name.endswith(".pdf"))
-        self.assertEqual(context.sent[1][1].parts, [])
-        for _, chain in context.sent[4:]:
+            self.assertEqual(pdf in parts[0][1], group == link_only)
+            if group == target:
+                self.assertTrue(messages[1].chain[0].name.endswith(".pdf"))
+                self.assertEqual(messages[1].parts, [])
+            chain = messages[-1]
+            self.assertIn("解除", chain.parts[0][1])
             self.assertEqual([kind for kind, _ in chain.parts], ["text"])
             self.assertNotIn(pdf, chain.parts[0][1])
 
@@ -1283,6 +1584,7 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
         plugin._settings["subscriptions"] = [
             {**_subscription(target, "rain"), "media_types": ["rain_forecast"]},
         ]
+        _enable_alerts(plugin)
         event = _alert(category="rain")
         media = AsyncMock(side_effect=main.CWAClientError("圖片下載失敗"))
         plugin._client = SimpleNamespace(download_official_media=media)
@@ -1339,6 +1641,7 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
                 "media_types": ["rain_warning_map", "rain_forecast"],
             },
         ]
+        _enable_alerts(plugin)
         event = _alert(category="rain")
 
         async def download(url: str, directory: Path, name: str, **kwargs: Any) -> Path:
@@ -1397,8 +1700,562 @@ class CombinedAlertTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.sent[-1][1].parts, [("text", "乙" * 600)])
 
 
+class AlertReliabilityTests(unittest.IsolatedAsyncioTestCase):
+    """Exercise routing and delivery decisions using the real scheduler helpers."""
+
+    def setUp(self) -> None:
+        self.context = StubContext()
+        self.context.platforms["qq"] = StubPlatform("aiocqhttp")
+        self.plugin = main.CWAAlertPlugin(self.context)
+        self.target = "qq:group:101"
+        self.rule = _subscription(self.target, "rain", "tsunami", "typhoon")
+        self.plugin._settings["subscriptions"] = [self.rule]
+        _enable_alerts(self.plugin)
+        self.event = _alert(category="rain", title="豪雨特報")
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(
+            patch.object(self.plugin, "_temp_directory", return_value=Path(directory))
+        )
+
+    async def dispatch(self, *events: Any) -> None:
+        await self.plugin._dispatch_alert_events(
+            events or (self.event,), baseline_only=False
+        )
+
+    def record(self, part: str = "text") -> dict[str, Any]:
+        key = service.delivery_key(
+            service.event_fingerprint(self.event), self.target, part
+        )
+        return self.plugin._delivery_status[key]
+
+    def make_due(self) -> None:
+        self.record()["last_attempt_at"] = (
+            datetime.now(timezone.utc) - timedelta(seconds=65)
+        ).isoformat()
+
+    async def test_disabled_during_fetch_does_not_send(self):
+        async def fetch():
+            self.plugin._settings["enabled"] = False
+            return [self.event]
+
+        self.plugin._settings.update(source_mode="api", api_key="test-key")
+        self.plugin._client = SimpleNamespace(fetch_api_alerts=fetch)
+        await self.plugin._poll_alerts()
+        self.assertEqual(self.context.sent, [])
+        self.assertEqual(self.plugin._delivery_status, {})
+
+    async def test_rules_rechecked_after_media_download(self):
+        self.rule["media_types"] = ["rain_forecast"]
+        other = "qq:group:202"
+        self.plugin._settings["subscriptions"].append(dict(self.rule, target_umo=other))
+        _enable_alerts(self.plugin)
+
+        async def fetch(*args):
+            self.plugin._groups = [{"target_umo": other}]
+            self.plugin._settings["subscriptions"] = [
+                self.rule,
+                _subscription(other, "rain"),
+            ]
+            return {"rain_forecast": (Path("test.png"), None)}
+
+        self.plugin._collect_alert_media = fetch
+        await self.dispatch()
+        self.assertEqual([target for target, _ in self.context.sent], [other])
+        self.assertEqual([name for name, _ in self.context.sent[0][1].parts], ["text"])
+
+    async def test_qq_wrapped_timeout_does_not_fall_back_or_repeat(self):
+        self.context.send_results = [
+            RuntimeError("ActionFailed: Timeout: NTEvent sendMsg")
+        ]
+        self.rule["media_types"] = ["rain_forecast"]
+        self.plugin._collect_alert_media = AsyncMock(
+            return_value={"rain_forecast": (Path("test.png"), None)}
+        )
+        await self.dispatch()
+        self.make_due()
+        await self.dispatch()
+        await self.plugin._retry_pending_alerts()
+        self.assertEqual(len(self.context.sent), 1)
+        self.assertEqual(
+            [name for name, _ in self.context.sent[0][1].parts], ["text", "image"]
+        )
+        for part in ("text", "rain_forecast"):
+            self.assertEqual(self.record(part)["status"], "unconfirmed")
+            self.assertNotIn("retry_alert", self.record(part))
+        self.plugin._collect_alert_media.assert_awaited_once()
+
+    async def test_unconfirmed_pdf_does_not_trigger_link_fallback(self):
+        self.event = _alert()
+        self.context.send_results = [True, TimeoutError()]
+        self.rule["media_types"] = ["typhoon_pdf"]
+        self.plugin._collect_alert_media = AsyncMock(
+            return_value={"typhoon_pdf": (Path("test.pdf"), None)}
+        )
+        await self.dispatch()
+        await self.dispatch()
+        self.assertEqual(len(self.context.sent), 2)
+        self.assertEqual(self.record()["status"], "success")
+        self.assertEqual(self.record("typhoon_pdf")["status"], "unconfirmed")
+
+    async def test_retry_resumes_snapshot_after_rss_item_disappears(self):
+        self.event = replace(
+            self.event, source="rss", description="甲" * 1400 + "\n\n" + "乙" * 650
+        )
+        self.context.send_results = [True, False, True]
+        with patch.object(main.asyncio, "sleep", new_callable=AsyncMock):
+            await self.dispatch()
+            self.assertEqual(self.record()["content"]["accepted"], 1)
+            self.assertEqual(self.record()["status"], "failed")
+            await self.plugin._retry_pending_alerts()
+            self.assertEqual(len(self.context.sent), 2)
+            self.make_due()
+            await self.plugin._dispatch_alert_events((), baseline_only=False)
+            await self.plugin._retry_pending_alerts()
+        self.assertEqual(len(self.context.sent), 3)
+        self.assertEqual(self.context.sent[1][1].parts, self.context.sent[2][1].parts)
+        self.assertNotIn("甲", self.context.sent[2][1].parts[0][1])
+        self.assertEqual(self.record()["status"], "success")
+        self.assertNotIn("retry_alert", self.record())
+
+    async def test_stop_after_three_attempts_including_initial_send(self):
+        self.context.send_results = [False] * 4
+        await self.dispatch()
+        for _ in range(4):
+            self.make_due()
+            await self.dispatch()
+            await self.plugin._retry_pending_alerts()
+        self.assertEqual(len(self.context.sent), 3)
+        self.assertEqual(self.record()["attempts"], 3)
+        self.assertNotIn("retry_alert", self.record())
+
+    async def test_retry_window_applies_without_official_expiry(self):
+        self.context.send_results = [False]
+        await self.dispatch()
+        self.make_due()
+        self.record()["first_attempt_at"] = (
+            datetime.now(timezone.utc) - timedelta(hours=1)
+        ).isoformat()
+        await self.plugin._retry_pending_alerts()
+        await self.dispatch()
+        self.assertEqual(len(self.context.sent), 1)
+        self.assertNotIn("retry_alert", self.record())
+
+    async def test_expired_or_unsubscribed_reports_do_not_retry(self):
+        for expired in (True, False):
+            with self.subTest(expired=expired):
+                self.event = _alert(
+                    category="rain",
+                    title=f"豪雨特報{int(expired)}",
+                    official_id=f"rain-{expired}",
+                )
+                self.context.send_results = [False]
+                await self.dispatch()
+                self.make_due()
+                if expired:
+                    self.record()["retry_alert"]["expires_at"] = (
+                        datetime.now(timezone.utc) - timedelta(seconds=1)
+                    ).isoformat()
+                else:
+                    self.rule["enabled"] = False
+                await self.plugin._retry_pending_alerts()
+                self.assertEqual(self.record()["attempts"], 1)
+                self.assertNotIn("retry_alert", self.record())
+
+    async def test_cap_cancel_stops_original_but_not_neighboring_report(self):
+        self.event = replace(
+            self.event,
+            official_id_kind="cap",
+            cap_sender="test@example.com",
+            issue_at=self.event.published_at,
+            display_areas=("臺北市中正區",),
+        )
+        neighbor = replace(
+            self.event, official_id="id-2", display_areas=("臺北市大同區",)
+        )
+        cancellation = replace(
+            self.event,
+            official_id="id-3",
+            is_cancellation=True,
+            msg_type="cancel",
+            references=(
+                (self.event.cap_sender, self.event.official_id, self.event.issue_at),
+            ),
+        )
+        self.context.send_results = [False, True, True]
+        await self.dispatch(self.event, neighbor)
+        self.make_due()
+        await self.dispatch(cancellation, self.event, neighbor)
+        await self.plugin._retry_pending_alerts()
+        self.assertEqual(len(self.context.sent), 3)
+        self.assertIn("大同區", self.context.sent[1][1].parts[0][1])
+        self.assertIn("解除", self.context.sent[2][1].parts[0][1])
+        self.assertNotIn("retry_alert", self.record())
+        self.assertEqual(len(self.plugin._seen_events), 3)
+
+    async def test_preview_and_dispatch_share_identity_rules(self):
+        report = replace(
+            _alert(category="tsunami", title="海嘯消息"), tsunami_report="11500802"
+        )
+        rss = replace(
+            report, source="rss", official_id="rss-id", description="同一報的精簡摘要"
+        )
+        second = replace(report, tsunami_report="11500803", description="另一報")
+        events = (report, rss, second)
+        self.plugin._fetch_alert_source = AsyncMock(return_value=events)
+        STUB_REQUEST.payload = {"kind": "alerts", "source": "api", "rule": self.rule}
+        preview = (await self.plugin.page_preview()).body
+        self.assertEqual(self.plugin._seen_events, {})
+        await self.dispatch(report)
+        await self.dispatch(rss, second)
+        self.assertEqual(len(self.context.sent), 2)
+        self.assertEqual(
+            preview["messages"],
+            [message.parts[0][1] for _, message in self.context.sent],
+        )
+
+    async def test_slow_platform_does_not_hold_other_groups_or_duplicate(self):
+        other = "qq:group:202"
+        self.plugin._settings["subscriptions"].append(_subscription(other, "rain"))
+        _enable_alerts(self.plugin)
+        self.plugin._settings["subscriptions"][1]["media_types"] = ["rain_forecast"]
+        slow_started = asyncio.Event()
+        fast_received = asyncio.Event()
+        slow_cancelled = asyncio.Event()
+        self.plugin._collect_alert_media = AsyncMock(
+            return_value={"rain_forecast": (Path("test.png"), None)}
+        )
+
+        async def send(target, chain):
+            if target == self.target:
+                slow_started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    slow_cancelled.set()
+            else:
+                self.assertEqual([name for name, _ in chain.parts], ["text", "image"])
+                await slow_started.wait()
+                self.assertFalse(slow_cancelled.is_set())
+                fast_received.set()
+            return True
+
+        self.context.send_message = AsyncMock(side_effect=send)
+        with patch.object(main, "PLATFORM_SEND_TIMEOUT_SECONDS", 0.2):
+            await self.dispatch()
+        self.assertTrue(fast_received.is_set())
+        self.assertTrue(slow_cancelled.is_set())
+        self.assertEqual(self.record()["status"], "unconfirmed")
+        self.assertEqual(self.context.send_message.await_count, 2)
+
+    async def test_reference_only_cancel_does_not_publish_generic_warning(self):
+        now = self.event.published_at
+        self.event = replace(
+            self.event,
+            official_id_kind="cap",
+            cap_sender="test@example.com",
+            issue_at=now,
+        )
+        cancellation = replace(
+            self.event,
+            category="other",
+            official_id="id-3",
+            is_cancellation=True,
+            msg_type="cancel",
+            reference_only=True,
+            references=((self.event.cap_sender, self.event.official_id, now),),
+        )
+        self.rule["alert_types"].append("other")
+        self.context.send_results = [False]
+        await self.dispatch()
+        self.make_due()
+        await self.dispatch(cancellation)
+        await self.plugin._retry_pending_alerts()
+        self.assertEqual(len(self.context.sent), 1)
+        self.assertNotIn("retry_alert", self.record())
+
+    async def test_same_group_receives_older_typhoon_before_newer_cancellation(self):
+        old = replace(
+            _alert(),
+            published_at=(
+                datetime.now(timezone.utc) - timedelta(minutes=2)
+            ).isoformat(),
+        )
+        current = replace(_alert(title="海上颱風警報解除"), is_cancellation=True)
+        other = "qq:group:202"
+        self.rule["media_types"] = ["typhoon_bulletin"]
+        self.plugin._settings["subscriptions"].append(_subscription(other, "typhoon"))
+        _enable_alerts(self.plugin)
+
+        async def collect(event, fingerprint, selected, path, latest):
+            self.assertEqual(latest, datetime.fromisoformat(current.published_at))
+            self.assertLess(datetime.fromisoformat(event.published_at), latest)
+            await asyncio.sleep(0)
+            return {}
+
+        self.plugin._collect_alert_media = collect
+        await self.dispatch(current, old)
+        for group in (self.target, other):
+            messages = [
+                chain.parts[0][1]
+                for target, chain in self.context.sent
+                if target == group
+            ]
+            self.assertEqual(
+                messages,
+                [service.format_alert_event(old), service.format_alert_event(current)],
+            )
+
+    async def test_forecast_slots_do_not_interleave_in_one_group(self):
+        subscription = dict(self.rule, forecast_enabled=True)
+        self.plugin._settings["subscriptions"] = [subscription]
+        first = service.ForecastSlot("2026-12-20", "07:30", "slot:first")
+        second = service.ForecastSlot("2026-12-20", "07:40", "slot:second")
+        self.plugin._fetch_weather_with_fallback = AsyncMock(
+            return_value=("rss", (_forecast("臺北市"),))
+        )
+        began, finish = asyncio.Event(), asyncio.Event()
+        sequence = []
+
+        async def deliver(key, *args, **kwargs):
+            sequence.append(f"{key}:1")
+            if key == first.key:
+                began.set()
+                await finish.wait()
+            sequence.append(f"{key}:2")
+            return True, None
+
+        self.plugin._deliver_text = deliver
+        with patch.object(service, "due_forecast_slots", return_value=[second, first]):
+            worker = asyncio.create_task(self.plugin._send_due_forecasts())
+            try:
+                await asyncio.wait_for(began.wait(), 1)
+                await asyncio.sleep(0)
+                self.assertEqual(sequence, [f"{first.key}:1"])
+            finally:
+                finish.set()
+                await worker
+        self.assertEqual(
+            sequence, ["slot:first:1", "slot:first:2", "slot:second:1", "slot:second:2"]
+        )
+
+
 class PluginPageTests(unittest.IsolatedAsyncioTestCase):
-    """Validate secret masking and optimistic concurrency responses."""
+    """Validate group previews, diagnostics and settings changes."""
+
+    async def test_rule_preview_uses_draft_filters_without_sending_or_saving(
+        self,
+    ) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        target = "qq:group:100"
+        plugin._groups = [{"target_umo": target}]
+        plugin._settings["subscriptions"] = [_subscription(target, "heat")]
+        original = copy.deepcopy(plugin._settings)
+        rain = _alert(category="rain", title="臺北市豪雨特報")
+        local = replace(rain, areas=("花蓮縣",), title="花蓮縣豪雨特報")
+        national = _alert(category="typhoon", title="海上颱風警報")
+        expired = replace(
+            local,
+            title="過期特報",
+            expires_at=(datetime.now(timezone.utc) - timedelta(minutes=1)).isoformat(),
+        )
+        plugin._fetch_alert_source = AsyncMock(
+            return_value=(
+                rain,
+                _alert(category="heat", title="高溫資訊"),
+                expired,
+                local,
+                replace(local, official_id="duplicate", source="rss"),
+                national,
+            )
+        )
+        STUB_REQUEST.payload = {
+            "kind": "alerts",
+            "source": "api",
+            "rule": {
+                "target_umo": target,
+                "cities": ["花蓮縣"],
+                "alert_types": ["rain", "typhoon"],
+            },
+        }
+
+        response = (await plugin.page_preview()).body
+
+        self.assertTrue(response["ok"])
+        self.assertEqual(
+            response["messages"],
+            [service.format_alert_event(local), service.format_alert_event(national)],
+        )
+        self.assertEqual(plugin._settings, original)
+        self.assertEqual(plugin._seen_events, {})
+        self.assertEqual(plugin._delivery_status, {})
+        self.assertEqual(plugin._kv, {})
+        self.assertEqual(plugin.context.sent, [])
+
+    async def test_weather_preview_keeps_selection_order_and_names_missing_cities(
+        self,
+    ) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        north, south = _forecast("臺北市"), _forecast("高雄市")
+        plugin._fetch_weather_source = AsyncMock(side_effect=[(north, south), (north,)])
+        STUB_REQUEST.payload = {
+            "kind": "weather",
+            "source": "rss",
+            "rule": {"target_umo": "qq:group:100", "cities": ["高雄市", "台北市"]},
+        }
+
+        response = (await plugin.page_preview()).body
+
+        plugin._fetch_weather_source.assert_awaited_once_with(
+            "rss", ["高雄市", "臺北市"], record_city_errors=False
+        )
+        self.assertTrue(response["ok"])
+        self.assertEqual(
+            response["messages"],
+            [
+                "\n\n".join(
+                    service.format_weather_forecast(forecast)
+                    for forecast in (south, north)
+                )
+            ],
+        )
+        incomplete = (await plugin.page_preview()).body
+        self.assertTrue(incomplete["ok"])
+        self.assertIn("臺北市", incomplete["messages"][0])
+        self.assertIn("暫未取得預報：高雄市", incomplete["messages"][0])
+
+    async def test_rss_preview_preserves_scheduled_weather_city_errors(self) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._source_state["last_weather_rss_city_errors"] = {"花蓮縣": "先前逾時"}
+        before = copy.deepcopy(plugin._source_state)
+        plugin._client = SimpleNamespace(
+            api_key="",
+            fetch_rss_weather=AsyncMock(
+                side_effect=[_forecast("臺北市"), main.CWAClientError("預覽逾時")]
+            ),
+        )
+        STUB_REQUEST.payload = {"kind": "weather", "source": "rss", "city": "臺北市"}
+        self.assertTrue((await plugin.page_preview()).body["ok"])
+        self.assertEqual(plugin._source_state, before)
+        STUB_REQUEST.payload = {
+            "kind": "weather",
+            "source": "rss",
+            "rule": {"target_umo": "qq:group:100", "cities": ["高雄市"]},
+        }
+        self.assertFalse((await plugin.page_preview()).body["ok"])
+        self.assertEqual(plugin._source_state, before)
+
+    async def test_current_preview_can_mix_sources_without_changing_health(self):
+        plugin = main.CWAAlertPlugin(StubContext())
+        plugin._settings.update({"source_mode": "auto", "api_key": "test-key"})
+        before = copy.deepcopy(plugin._source_state)
+        north = _forecast("臺北市", source="api")
+        south = _forecast("高雄市")
+        plugin._client = SimpleNamespace(
+            api_key="",
+            fetch_api_weather=AsyncMock(return_value=(north,)),
+            fetch_rss_weather=AsyncMock(return_value=south),
+        )
+        STUB_REQUEST.payload = {
+            "kind": "weather",
+            "source": "current",
+            "rule": {"target_umo": "qq:group:100", "cities": ["高雄市", "臺北市"]},
+        }
+        preview = (await plugin.page_preview()).body
+        self.assertEqual(preview["source"], "mixed")
+        plugin._client.fetch_rss_weather.assert_awaited_once_with("高雄市")
+        self.assertEqual(
+            preview["messages"], [plugin._format_group_forecast((south, north))]
+        )
+        self.assertEqual(plugin._source_state, before)
+
+    async def test_legacy_preview_payloads_still_accept_one_city_and_all_alerts(
+        self,
+    ) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        north = _forecast("臺北市")
+        rain = _alert(category="rain", title="大雨特報")
+        plugin._fetch_weather_source = AsyncMock(return_value=(north,))
+        plugin._fetch_alert_source = AsyncMock(return_value=(rain,))
+        STUB_REQUEST.payload = {"kind": "weather", "source": "rss", "city": "台北市"}
+        weather = (await plugin.page_preview()).body
+        self.assertEqual(weather["messages"], [service.format_weather_forecast(north)])
+        STUB_REQUEST.payload = {"kind": "alerts", "source": "api"}
+        alerts = (await plugin.page_preview()).body
+        self.assertEqual(alerts["messages"], [service.format_alert_event(rain)])
+
+    async def test_save_and_preview_guard_local_only_rules_without_cities(self) -> None:
+        context = StubContext()
+        context.platforms["qq"] = StubPlatform("aiocqhttp")
+        plugin = main.CWAAlertPlugin(context)
+        target = "qq:group:100"
+        plugin._groups = [{"target_umo": target}]
+        disabled = dict(_subscription(target, "rain"), cities=[], enabled=False)
+        plugin._settings["subscriptions"] = [disabled]
+        rule = dict(disabled, enabled=True)
+        STUB_REQUEST.payload = {"revision": 0, "subscriptions": [rule]}
+        response = await plugin.page_save_settings()
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("縣市", response.body["message"])
+        self.assertEqual(plugin._settings["subscriptions"], [disabled])
+        self.assertEqual(plugin._kv, {})
+        plugin._fetch_alert_source = AsyncMock(return_value=(_alert(),))
+        STUB_REQUEST.payload = {"kind": "alerts", "rule": rule}
+        preview = (await plugin.page_preview()).body
+        self.assertFalse(preview["ok"])
+        self.assertIn("縣市", preview["message"])
+        plugin._fetch_alert_source.assert_not_awaited()
+
+        rule["alert_types"] = ["rain", "typhoon"]
+        STUB_REQUEST.payload = {"revision": 0, "subscriptions": [rule]}
+        self.assertEqual((await plugin.page_save_settings()).status_code, 200)
+        saved = plugin._kv[main.SETTINGS_KEY]["subscriptions"][0]
+        self.assertEqual(saved["alert_types"], ["rain", "typhoon"])
+        self.assertEqual(saved["cities"], [])
+
+    async def test_unrelated_save_preserves_legacy_enabled_rule_without_cities(
+        self,
+    ) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        target = "qq:group:100"
+        plugin._groups = [{"target_umo": target}]
+        legacy = dict(_subscription(target, "rain"), cities=[])
+        plugin._settings = plugin._load_settings({"subscriptions": [legacy]})
+        self.assertEqual(plugin._settings["subscriptions"], [legacy])
+        STUB_REQUEST.payload = dict(plugin._settings, poll_interval_seconds=180)
+        self.assertEqual((await plugin.page_save_settings()).status_code, 200)
+        saved = plugin._kv[main.SETTINGS_KEY]
+        self.assertEqual(saved["subscriptions"], [legacy])
+        self.assertEqual(saved["poll_interval_seconds"], 180)
+
+    async def test_api_source_route_preserves_dataset_diagnostics(self) -> None:
+        context = StubContext()
+        plugin = main.CWAAlertPlugin(context)
+        datasets = [
+            {"id": "F-C0032-001", "status": "ok", "count": 22},
+            {"id": "W-C0033-008", "status": "missing", "count": None},
+            {"id": "W-C0033-010", "status": "error", "error": "連線逾時。"},
+        ]
+        result = {
+            "ok": True,
+            "source": "api",
+            "count": 22,
+            "partial": True,
+            "datasets": datasets,
+        }
+        plugin._client = SimpleNamespace(
+            api_key="", test_api=AsyncMock(return_value=result)
+        )
+        route = next(
+            handler
+            for path, handler, methods, _ in context.routes
+            if path == f"/{main.PLUGIN_NAME}/source/test" and methods == ["POST"]
+        )
+        STUB_REQUEST.payload = {"source": "api"}
+        response = (await route()).body
+        self.assertEqual(response["datasets"], datasets)
+        self.assertTrue(response["partial"])
+        self.assertEqual(response["item_count"], 22)
+        self.assertGreaterEqual(response["latency_ms"], 0)
 
     async def test_history_previews_delivered_chunks_and_retries_only_remaining(
         self,

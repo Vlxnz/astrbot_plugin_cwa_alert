@@ -32,6 +32,9 @@ jobs:
       - name: 檢查管理頁 JavaScript
         run: node --check pages/settings/app.js
 
+      - name: 執行管理頁離線互動測試
+        run: node --test tests/settings.test.cjs
+
       - name: 執行離線單元測試
         run: python -m unittest discover -s tests -v
 

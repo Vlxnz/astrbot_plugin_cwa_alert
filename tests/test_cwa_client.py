@@ -325,8 +325,65 @@ class CityAndClassificationTests(unittest.TestCase):
         self.assertEqual(cwa.classify_alert("大雨特報"), "rain")
         self.assertEqual(cwa.classify_alert("未分類測試"), "other")
 
+    def test_explicit_headlines_override_incidental_hazards_in_body(self) -> None:
+        for headline, description, expected in (
+            ("豪雨特報", "受颱風外圍環流影響，臺東縣有局部豪雨。", "rain"),
+            ("海嘯消息", "以下為地震資訊。", "tsunami"),
+            ("低溫特報", "低溫期間部分地區將有濃霧。", "cold"),
+            ("海上颱風警報", "另發布豪雨特報。", "typhoon"),
+            ("陸上強風特報", "受颱風影響。", "wind"),
+            ("霜害預警", "低溫特報另行發布。", "other"),
+            ("12/02 12:34 發布天氣警特報", "發布大雷雨即時訊息。", "thunderstorm"),
+            ("綜合警特報", "高溫特報", "heat"),
+            ("中央氣象署發布綜合天氣警特報", "豪雨特報", "rain"),
+            ("警報/特報", "發布大雷雨即時訊息。", "thunderstorm"),
+        ):
+            with self.subTest(headline=headline):
+                self.assertEqual(cwa.classify_alert(headline, description), expected)
+
 
 class RSSTests(unittest.TestCase):
+    def test_cancelled_only_for_explicit_release_headlines(self) -> None:
+        for title, expected in (
+            ("海上颱風警報", False),
+            ("颱風警報解除前應注意事項", False),
+            ("海上颱風警報尚未解除", False),
+            ("颱風警報預計解除", False),
+            ("預計解除颱風警報", False),
+            ("07/12 06:00 解除海上陸上颱風警報", True),
+            ("解除大雨特報", True),
+            ("海嘯警報解除", True),
+            ("濃霧特報（解除）", True),
+            ("取消高溫資訊", True),
+        ):
+            with self.subTest(title=title):
+                item = cwa.RSSItem(title, "警報解除前請持續留意。", "", "", "")
+                (event,) = cwa.normalize_rss_alerts([item])
+                self.assertEqual(event.is_cancellation, expected)
+
+    def test_report_identity_only_uses_explicit_numbers_or_trusted_paths(self) -> None:
+        base = "https://scweb.cwa.gov.tw/zh-tw/earthquake/details/"
+        for title, link, expected in (
+            ("第 082 號有感地震報告", "", "082"),
+            ("顯著有感地震報告", base + "2026082", "082"),
+            ("顯著有感地震報告", base + "2026120212321945082", "082"),
+            ("顯著有感地震報告", base + "202612021232194508", ""),
+            ("顯著有感地震報告", base + "2026120212321945000", ""),
+            ("第 000 號有感地震報告", "", ""),
+            ("小區域有感地震報告", base + "2026082", ""),
+            (
+                "顯著有感地震報告",
+                base.replace("scweb.cwa.gov.tw", "example.com") + "2026082",
+                "",
+            ),
+        ):
+            with self.subTest(title=title, link=link):
+                item = cwa.RSSItem(title, "", link, "", "2026-12-02T08:00:00+08:00")
+                (event,) = cwa.normalize_rss_alerts([item])
+                self.assertEqual(event.earthquake_report, expected)
+                self.assertEqual(event.official_id_kind, "url" if link else "")
+                self.assertEqual(event.issue_at, item.published_at)
+
     def test_warning_rss_normalizes_html_dates_areas_and_bulletin(self) -> None:
         items = cwa.parse_rss_items(WARNING_RSS)
         self.assertEqual(len(items), 2)
@@ -474,6 +531,193 @@ class APINormalizationTests(unittest.TestCase):
         self.assertEqual(events[0].effective_at, "2026-07-12 07:58:00")
         self.assertTrue(events[0].report_image.endswith("EE2026112516471755081_H.png"))
         self.assertTrue(events[0].shakemap_image.endswith("2026081i.png"))
+
+    def test_quake_structured_fields_do_not_invent_an_issue_time(self) -> None:
+        quake = {
+            "EarthquakeNo": 115082,
+            "ReportType": "顯著有感地震報告",
+            "EarthquakeInfo": {
+                "OriginTime": "2026-12-02 08:00:01",
+                "FocalDepth": 12.6,
+                "Epicenter": {"Location": "臺東縣近海"},
+                "EarthquakeMagnitude": {"MagnitudeValue": 5.2},
+            },
+            "Intensity": {
+                "ShakingArea": [
+                    {"AreaIntensity": "5弱"},
+                    {"AreaIntensity": "5強"},
+                    {"AreaIntensity": "4級"},
+                ]
+            },
+        }
+        for category in ("significant_earthquake", "local_earthquake"):
+            with self.subTest(category=category):
+                (event,) = cwa.normalize_api_alerts(
+                    cwa.API_DATASETS[category], {"records": {"Earthquake": [quake]}}
+                )
+                self.assertEqual(event.origin_at, "2026-12-02 08:00:01")
+                self.assertEqual(event.issue_at, "")
+                self.assertEqual(event.magnitude, "5.2")
+                self.assertEqual(event.location, "臺東縣近海")
+                self.assertEqual(event.depth_km, "12.6")
+                self.assertEqual(event.max_intensity, "5強")
+                self.assertEqual(event.earthquake_report, "115082")
+                self.assertEqual(event.official_id_kind, "earthquake")
+
+    def test_quake_issue_time_is_independent_of_origin_and_legacy_default(self) -> None:
+        quake = {
+            "ReportType": "顯著有感地震報告",
+            "IssueTime": "2026-12-02 12:36:01",
+            "EarthquakeInfo": {"OriginTime": "2026-12-02 12:32:19"},
+        }
+        (event,) = cwa.normalize_api_alerts(
+            "E-A0015-001", {"records": {"Earthquake": [quake]}}
+        )
+        self.assertEqual(event.issue_at, quake["IssueTime"])
+        self.assertEqual(event.origin_at, quake["EarthquakeInfo"]["OriginTime"])
+        self.assertIsNone(cwa.AlertEvent.__dataclass_fields__["issue_at"].default)
+
+    def test_cap_instructions_areas_and_reference_ids_survive_parsing(self) -> None:
+        source = """<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+          <identifier>event-b</identifier><sender>unit</sender>
+          <sent>2026-12-02T09:00:00+08:00</sent>
+          <msgType>Update</msgType><status>Actual</status><scope>Public</scope>
+          <references>unit,event-a,2026-12-02T08:16:00+08:00 invalid
+            other,event-a,2026-12-02T08:16:00+08:00
+            unit,event-a,2026-12-02T07:16:00+08:00
+            unit,invalid,not-a-date unit,event-a,2026-12-02T08:16:00+08:00
+            unit,invalid,2026-12-02T08:16:00</references>
+          <info><headline>大雷雨即時訊息</headline>
+          <description>對流雲系發展旺盛。警報解除前請持續留意。</description>
+          <instruction>請勿前往河邊。</instruction>
+          <area><areaDesc>新北市烏來區、坪林區</areaDesc></area>
+          <area><areaDesc>宜蘭縣大同鄉</areaDesc></area></info></alert>"""
+        (event,) = cwa._parse_cap_file(source.encode(), "W-C0033-007")
+        self.assertEqual(event.official_id_kind, "cap")
+        self.assertEqual(
+            event.references,
+            (
+                ("unit", "event-a", "2026-12-02T08:16:00+08:00"),
+                ("other", "event-a", "2026-12-02T08:16:00+08:00"),
+                ("unit", "event-a", "2026-12-02T07:16:00+08:00"),
+            ),
+        )
+        self.assertEqual(event.cap_sender, "unit")
+        self.assertFalse(event.reference_only)
+        self.assertFalse(event.is_cancellation)
+        self.assertEqual(event.msg_type, "update")
+        self.assertEqual(event.display_areas, ("新北市烏來區、坪林區", "宜蘭縣大同鄉"))
+        self.assertEqual(event.areas, ("新北市", "宜蘭縣"))
+        self.assertEqual(event.instruction, "請勿前往河邊。")
+        self.assertNotIn("請勿前往河邊", event.description)
+
+    def test_public_cap_cancel_without_info_keeps_only_the_reference(self) -> None:
+        source = """<alerts xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+          <alert>
+            <identifier>warning</identifier><sender>unit</sender>
+            <sent>2026-12-02T08:16:00+08:00</sent><msgType>Alert</msgType>
+            <status>Actual</status><scope>Public</scope>
+            <info><headline>大雷雨即時訊息</headline></info>
+          </alert>
+          <alert>
+            <identifier>cancel</identifier><sender>unit</sender>
+            <sent>2026-12-02T09:00:00+08:00</sent><msgType>Cancel</msgType>
+            <status>Actual</status><scope>Public</scope>
+            <references>unit,warning,2026-12-02T08:16:00+08:00</references>
+          </alert>
+        </alerts>"""
+        for dataset_id in ("W-C0033-007", "W-C0033-002"):
+            with self.subTest(dataset_id=dataset_id):
+                initial, cancel = cwa._parse_cap_file(source.encode(), dataset_id)
+                self.assertEqual(initial.title, "大雷雨即時訊息")
+                self.assertEqual(cancel.official_id, "cancel")
+                self.assertTrue(cancel.is_cancellation)
+                self.assertTrue(cancel.reference_only)
+                self.assertEqual(cancel.title, "")
+                self.assertEqual(cancel.description, "")
+                self.assertEqual(
+                    cancel.references, (("unit", "warning", initial.issue_at),)
+                )
+
+    def test_cap_ignores_test_private_ack_and_unusable_messages(self) -> None:
+        base = {
+            "identifier": "notice",
+            "sender": "unit",
+            "sent": "2026-12-02T09:00:00+08:00",
+            "status": "Actual",
+            "scope": "Public",
+            "msgType": "Cancel",
+            "references": "unit,warning,2026-12-02T08:16:00+08:00",
+        }
+        cases = (
+            {"msgType": "Ack", "info": {"headline": "大雷雨即時訊息"}},
+            {"msgType": "Error", "info": {"headline": "大雷雨即時訊息"}},
+            {"msgType": "Update"},
+            {"scope": "Private"},
+            {"status": "Test", "info": {"headline": "解除大雷雨即時訊息"}},
+            {"status": ""},
+            {"sender": ""},
+            {"references": "unusable"},
+        )
+        for overrides in cases:
+            with self.subTest(overrides=overrides):
+                self.assertEqual(
+                    cwa.normalize_api_alerts(
+                        "W-C0033-007", {"records": [{**base, **overrides}]}
+                    ),
+                    (),
+                )
+
+    def test_structured_message_type_overrides_cancellation_language(self) -> None:
+        for msg_type, title, expected in (
+            ("Alert", "解除颱風警報", False),
+            ("Update", "海上颱風警報解除", False),
+            ("Cancel", "海上颱風警報", True),
+            ("", "海上颱風警報解除", True),
+        ):
+            with self.subTest(msg_type=msg_type):
+                (event,) = cwa.normalize_api_alerts(
+                    "W-C0034-001",
+                    {
+                        "records": {
+                            "tropicalCyclone": [
+                                {
+                                    "headline": title,
+                                    "msgType": msg_type,
+                                    "description": "警報解除前請持續留意。",
+                                    "areaDesc": "臺灣東北部海面、巴士海峽",
+                                }
+                            ]
+                        }
+                    },
+                )
+                self.assertIs(event.is_cancellation, expected)
+                self.assertEqual(event.areas, ())
+                self.assertEqual(event.display_areas, ("臺灣東北部海面、巴士海峽",))
+
+    def test_integrated_content_preserves_each_record_and_its_own_title(self) -> None:
+        records = [
+            {
+                "datasetInfo": {"datasetDescription": "大雨特報"},
+                "contents": {
+                    "content": [
+                        {"contentText": "臺南市有局部大雨。"},
+                        {"contentText": "請留意。"},
+                    ]
+                },
+            },
+            {
+                "datasetInfo": {"datasetDescription": "低溫特報"},
+                "contents": {"content": {"contentText": "金門縣部分地區將有濃霧。"}},
+            },
+        ]
+        rain, cold = cwa.normalize_api_alerts(
+            "W-C0033-002", {"records": {"record": records}}
+        )
+        self.assertEqual(rain.category, "rain")
+        self.assertEqual(rain.description, "臺南市有局部大雨。\n請留意。")
+        self.assertEqual(cold.category, "cold")
+        self.assertEqual(cold.description, "金門縣部分地區將有濃霧。")
 
     def test_warning_event_is_classified_and_extracts_areas(self) -> None:
         payload = {
@@ -809,23 +1053,97 @@ class TsunamiReportTests(unittest.TestCase):
 
 
 class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
-    async def test_api_diagnostic_checks_file_alerts_when_forecast_times_out(
+    async def test_api_diagnostic_checks_all_datasets_and_sanitizes_errors(
         self,
     ) -> None:
-        client = cwa.CWAClient(session=FakeSession([]), api_key="test")
-        fetch_weather = AsyncMock(side_effect=cwa.CWAClientError("連線逾時"))
-        fetch_alerts = AsyncMock(return_value=())
+        secret = "CWA-DIAGNOSTIC-SECRET"
+        client = cwa.CWAClient(session=FakeSession([]), api_key=secret)
+        forecast_id = cwa.API_DATASETS["weather"]
+        failed = cwa.API_DATASETS["significant_earthquake"]
+        fetch_weather = AsyncMock(
+            side_effect=cwa.CWAClientError(
+                "連線逾時 https://opendata.cwa.gov.tw/path?Authorization="
+                f"{secret}&format=JSON"
+            )
+        )
+
+        async def fetch_alert(dataset_id: str, **kwargs: Any):
+            if dataset_id == failed:
+                raise cwa.CWAAuthenticationError(401, f"授權失敗：{secret}")
+            return (APIAlertBatchTests.make_event(dataset_id),)
+
+        fetch_alerts = AsyncMock(side_effect=fetch_alert)
         with (
             patch.object(client, "fetch_api_weather", fetch_weather),
-            patch.object(client, "fetch_api_alerts", fetch_alerts),
+            patch.object(client, "fetch_api_alert_dataset", fetch_alerts),
         ):
             result = await client.test_api()
 
         self.assertTrue(result["ok"])
         self.assertTrue(result["partial"])
+        self.assertEqual(result["count"], 0)
         self.assertIn("縣市預報：連線逾時", result["message"])
+        rows = {row["id"]: row for row in result["datasets"]}
+        self.assertEqual(tuple(rows), (forecast_id, *cwa.ALERT_DATASET_IDS))
         self.assertEqual(
-            set(fetch_alerts.await_args.args[0]), cwa.SUPPLEMENTAL_ALERT_DATASET_IDS
+            [call.args[0] for call in fetch_alerts.await_args_list],
+            list(cwa.ALERT_DATASET_IDS),
+        )
+        self.assertEqual(rows[failed]["label"], "顯著有感地震")
+        self.assertEqual(rows[failed]["status"], "error")
+        self.assertIsNone(rows[failed]["count"])
+        self.assertEqual(rows[forecast_id]["status"], "error")
+        self.assertNotIn("?", rows[forecast_id]["error"])
+        self.assertNotIn(secret, json.dumps(result))
+        self.assertEqual(rows[cwa.API_DATASETS["tsunami"]]["count"], 1)
+        self.assertEqual(rows[cwa.API_DATASETS["tsunami"]]["status"], "ok")
+        self.assertIsNone(rows[cwa.API_DATASETS["tsunami"]]["error"])
+        for row in rows.values():
+            self.assertIsNotNone(datetime.fromisoformat(row["checked_at"]).tzinfo)
+
+    async def test_api_diagnostic_limits_concurrency(self) -> None:
+        client = cwa.CWAClient(session=FakeSession([]), api_key="test")
+        running = peak = 0
+
+        async def fetch(*args: Any, **kwargs: Any):
+            nonlocal running, peak
+            running += 1
+            peak = max(peak, running)
+            try:
+                await asyncio.sleep(0)
+                return ()
+            finally:
+                running -= 1
+
+        with (
+            patch.object(client, "fetch_api_weather", new=fetch),
+            patch.object(client, "fetch_api_alert_dataset", new=fetch),
+        ):
+            result = await client.test_api()
+
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["partial"])
+        self.assertGreater(peak, 1)
+        self.assertLessEqual(peak, cwa._API_DIAGNOSTIC_CONCURRENCY)
+        self.assertTrue(all(row["count"] == 0 for row in result["datasets"]))
+
+    async def test_api_diagnostic_all_probes_failing_is_unavailable(self) -> None:
+        client = cwa.CWAClient(session=FakeSession([]), api_key="test")
+
+        async def fetch(*args: Any, **kwargs: Any):
+            await asyncio.Event().wait()
+
+        with (
+            patch.object(client, "fetch_api_weather", new=fetch),
+            patch.object(client, "fetch_api_alert_dataset", new=fetch),
+            patch.object(cwa, "_API_DIAGNOSTIC_TIMEOUT_SECONDS", 0.01),
+        ):
+            result = await asyncio.wait_for(client.test_api(), timeout=1)
+
+        self.assertFalse(result["ok"])
+        self.assertFalse(result["partial"])
+        self.assertEqual(
+            {row["error"] for row in result["datasets"]}, {"資料集診斷逾時。"}
         )
 
     async def test_new_alert_sources_use_official_formats_and_normalize(self) -> None:
@@ -971,6 +1289,9 @@ class AsyncTransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(result["partial"])
         self.assertIn(f"暫無檔案：{code}", result["message"])
+        self.assertEqual(result["datasets"][1]["status"], "missing")
+        self.assertIsNone(result["datasets"][1]["count"])
+        self.assertIsNone(result["datasets"][1]["error"])
 
     async def test_unverified_missing_file_responses_remain_errors(self) -> None:
         for code, extension, on_storage, status, body in (

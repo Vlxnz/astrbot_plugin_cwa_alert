@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, is_dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 TAIPEI_TIMEZONE = timezone(timedelta(hours=8), name="Asia/Taipei")
 DEFAULT_POLL_INTERVAL_SECONDS = 120
@@ -682,7 +682,7 @@ def update_source_state(
 
 
 def event_fingerprint(event: Any) -> str:
-    """Build a source-independent SHA-256 identity for one alert event.
+    """Build the legacy content fingerprint for one alert event.
 
     API-only identifiers, RSS GUIDs, source names, and tracking query strings are
     deliberately excluded so a source switch does not replay the same warning.
@@ -726,6 +726,138 @@ def event_fingerprint(event: Any) -> str:
     parts = [category, title, bulletin, published, "|".join(areas), description]
     canonical = "\x1f".join(parts)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def event_identity_keys(event: Any) -> tuple[str, ...]:
+    """Return verified identity candidates followed by the legacy content hash.
+
+    Source-scoped identifiers must have a version timestamp and are never
+    compared between API and RSS. Matching across sources requires an official
+    report key; publication time alone never identifies an event.
+
+    Args:
+        event: Normalized alert event.
+
+    Returns:
+        Identity candidates, from strongest to legacy.
+    """
+    category = _event_category(event)
+    cancelled = "cancel" if _value(event, "is_cancellation", default=False) else "live"
+    source = str(_value(event, "source", default="") or "")
+    issue = _parse_datetime(_event_issue_at(event))
+    issued = _canonical_event_time(issue) if issue else ""
+    bulletin = _normalize_bulletin(_value(event, "bulletin_no", default=""))
+    update = (
+        "update"
+        if str(_value(event, "msg_type", default="") or "").lower() == "update"
+        else ""
+    )
+    keys: list[str] = []
+
+    def add(*parts: str) -> None:
+        payload = "\x1f".join((category, cancelled, update, *parts))
+        keys.append(f"event:v2:{hashlib.sha256(payload.encode('utf-8')).hexdigest()}")
+
+    report = ""
+    quake_scope: tuple[str, ...] = ()
+    if category == "tsunami":
+        report = str(_value(event, "tsunami_report", default="") or "")
+        if issued and re.fullmatch(r"[0-9]{6}(?:0[1-9]|[1-9][0-9])", report):
+            add("tsunami-report", report, issued)
+    elif category in {"significant_earthquake", "local_earthquake"}:
+        report = str(_value(event, "earthquake_report", default="") or "")
+        # The annual number can include the ROC year in structured data. The
+        # suffix 000 is not a numbered report and must never be a shared key.
+        if (
+            issue
+            and re.fullmatch(r"[0-9]{6}", report)
+            and int(report[:3]) == _as_taipei(issue).year - 1911
+        ):
+            report = report[-3:]
+        if (
+            category == "significant_earthquake"
+            and issue
+            and re.fullmatch(r"[0-9]{1,3}", report)
+            and int(report) > 0
+        ):
+            report = str(int(report))
+            add("earthquake-report", report, issued, bulletin)
+        else:
+            quake_scope = (
+                _canonical_event_time(_value(event, "origin_at")),
+                _canonical_fingerprint_text(_value(event, "location", "epicenter")),
+            )
+
+    identifier = str(_value(event, "official_id", "guid", default="") or "").strip()
+    id_kind = str(_value(event, "official_id_kind", default="") or "")
+    if not id_kind:
+        id_kind = {"api": "api", "rss": "rss_guid"}.get(source, "")
+    real_id = (
+        0 < len(identifier) <= 256
+        and not any(ord(char) < 32 for char in identifier)
+        and not identifier.lower().startswith(("http:", "https:", "//", "/"))
+        and not re.fullmatch(r"[A-Z]-[A-Z]\d{4}-\d{3}", identifier)
+        and not (
+            category in {"significant_earthquake", "local_earthquake"}
+            and re.fullmatch(r"(?:[0-9]{3})?000|0", identifier)
+        )
+    )
+    if (
+        issued
+        and real_id
+        and (
+            (source == "api" and id_kind in {"api", "cap", "earthquake"})
+            or (source == "rss" and id_kind == "rss_guid")
+        )
+    ):
+        # A single CAP envelope may contain separate areas/levels. A county
+        # used to route messages is not enough to distinguish those entries.
+        scope = ()
+        if id_kind == "cap" or category not in NATIONAL_ALERT_TYPES:
+            scope = tuple(
+                sorted(
+                    {
+                        canonical
+                        for area in _alert_display_areas(event)
+                        if (canonical := _canonical_fingerprint_text(area))
+                    }
+                )
+            )
+        if id_kind != "cap" or scope:
+            label = (
+                _canonical_fingerprint_text(_value(event, "title", default=""))
+                if id_kind == "cap"
+                else ""
+            )
+            add(
+                "source",
+                source,
+                id_kind,
+                str(_value(event, "cap_sender", default="") or "")
+                if id_kind == "cap"
+                else "",
+                identifier,
+                issued,
+                bulletin,
+                report,
+                *quake_scope,
+                label,
+                *scope,
+            )
+
+    legacy = event_fingerprint(event)
+    add(
+        "content",
+        legacy,
+        issued,
+        report,
+        *quake_scope,
+        _canonical_fingerprint_text(_value(event, "instruction", default="")),
+        *sorted(
+            {_canonical_fingerprint_text(area) for area in _alert_display_areas(event)}
+        ),
+    )
+    return (*keys, legacy)
 
 
 def subscription_accepts_event(subscription: Mapping[str, Any], event: Any) -> bool:
@@ -825,14 +957,7 @@ def format_weather_forecast(forecast: Any, *, max_periods: int = 3) -> str:
     for index, period in enumerate(periods[:max_periods], start=1):
         start = _value(period, "start_time", "start", default=None)
         end = _value(period, "end_time", "end", default=None)
-        if start and end:
-            time_range = f"{_display_time(start)}－{_display_time(end)}"
-        elif start:
-            time_range = _display_time(start)
-        elif end:
-            time_range = _display_time(end)
-        else:
-            time_range = "預報時段未提供"
+        time_range = _display_forecast_range(start, end)
         period_parts = [f"{index}. {time_range}"]
 
         weather = _value(period, "weather", "description", "wx", default=None)
@@ -867,9 +992,9 @@ def format_weather_forecast(forecast: Any, *, max_periods: int = 3) -> str:
 
     if not periods:
         lines.append("目前沒有可顯示的預報時段。")
-    link = _value(forecast, "link", "url", default=None)
+    link = _clean_url(str(_value(forecast, "link", "url", default="") or ""))
     if link:
-        lines.append(f"\n{_clean_url(str(link))}")
+        lines.append(f"\n{link}")
     return "\n".join(lines)
 
 
@@ -883,46 +1008,66 @@ def format_alert_event(event: Any) -> str:
         Plain-text alert with official wording and source attribution.
     """
     category = _event_category(event)
-    label = ALERT_TYPE_LABELS[category]
+    default_title = ALERT_TYPE_LABELS[category]
     cancelled = bool(
         _value(event, "is_cancellation", "is_cancelled", "cancelled", default=False)
     )
-    heading = f"【中央氣象署｜{label}{'解除／取消資訊' if cancelled else ''}】"
-    lines = [heading]
-    title = _value(event, "title", "headline", default=None)
-    if title:
-        title_text = str(title).strip()
-        if title_text != label:
-            lines.append(title_text)
+    published = _event_issue_at(event)
+    title = _display_alert_title(event, published) or default_title
+    description = str(
+        _value(event, "description", "summary", "content", default="") or ""
+    ).strip()
+    if _normalized_text(description) == _normalized_text(title):
+        description = ""
+    if cancelled and not re.search(r"解除|取消|撤銷|終止|結束", title):
+        title += "（解除）"
+    lines = [f"【中央氣象署｜{title}】"]
 
     bulletin = _value(event, "bulletin_no", "report_no", "serial_no", default=None)
     if bulletin:
-        lines.append(f"報次：{str(bulletin).strip()}")
-    published = _value(
-        event,
-        "published_at",
-        "published_time",
-        "sent_at",
-        default=None,
-    )
-    if published:
-        lines.append(f"發布時間：{_display_time(published)}")
-    areas = _event_areas(event)
-    if areas:
-        lines.append(f"影響區域：{'、'.join(areas)}")
-    magnitude = _value(event, "magnitude", default=None)
-    if magnitude not in (None, ""):
-        lines.append(f"地震規模：{str(magnitude).strip()}")
-    location = _value(event, "location", "epicenter", default=None)
-    if location:
-        lines.append(f"位置：{str(location).strip()}")
+        number = _normalize_bulletin(bulletin)
+        displayed_number = re.search(
+            r"第\s*([0-9]+)\s*報",
+            unicodedata.normalize("NFKC", f"{title} {description}"),
+        )
+        if not displayed_number or _normalize_bulletin(displayed_number[1]) != number:
+            lines.append(f"報次：{str(bulletin).strip()}")
 
-    description = _value(event, "description", "summary", "content", default=None)
+    is_earthquake = category in {"significant_earthquake", "local_earthquake"}
+    origin = _value(event, "origin_at", default=None) if is_earthquake else None
+    if origin:
+        lines.append(f"發震時間：{_display_time(origin, seconds=True)}")
+    elif published:
+        lines.append(f"發布時間：{_display_time(published)}")
+
+    if is_earthquake:
+        lines.extend(_earthquake_details(event, description))
+
+    areas = _alert_display_areas(event)
+    if areas and (not is_earthquake or _value(event, "display_areas")):
+        lines.append(f"{'解除範圍' if cancelled else '影響區域'}：{'、'.join(areas)}")
+    if not cancelled and category in {"thunderstorm", "mountain_rain"}:
+        warning_start = _parse_datetime(
+            _value(event, "effective_at", default=None) or published
+        )
+        warning_end = _parse_datetime(_value(event, "expires_at", default=None))
+        if (
+            warning_start
+            and warning_end
+            and (timedelta(0) < warning_end - warning_start <= timedelta(hours=6))
+        ):
+            lines.append(f"警示至：{_display_time(warning_end)}")
+
     if description:
-        lines.append(f"\n{str(description).strip()}")
-    link = _value(event, "link", "url", default=None)
+        lines.append(f"\n{description}")
+    instruction = str(_value(event, "instruction", default="") or "").strip()
+    if instruction and _normalized_text(instruction) not in _normalized_text(
+        description
+    ):
+        lines.append(f"\n官方指引：{instruction}")
+    link = _clean_url(str(_value(event, "link", "url", default="") or ""))
     if link:
-        lines.append(f"\n{_clean_url(str(link))}")
+        lines.append(f"\n{link}")
     return "\n".join(lines)
 
 
@@ -1132,6 +1277,7 @@ def mark_event_seen(
     seen_events: Mapping[str, Any] | None,
     event: Any,
     *,
+    fingerprint: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Record an event fingerprint and prune the resulting state.
@@ -1139,13 +1285,14 @@ def mark_event_seen(
     Args:
         seen_events: Existing fingerprint-to-record mapping.
         event: Alert event to mark.
+        fingerprint: Previously resolved identity for source or version aliases.
         now: Observation time.
 
     Returns:
         New pruned seen-event mapping.
     """
     result = dict(seen_events or {})
-    fingerprint = event_fingerprint(event)
+    fingerprint = fingerprint or event_fingerprint(event)
     timestamp = _normalize_timestamp(now or datetime.now(TAIPEI_TIMEZONE))
     existing = result.get(fingerprint)
     record = dict(existing) if isinstance(existing, Mapping) else {}
@@ -1236,6 +1383,7 @@ def mark_delivery_status(
     target_umo: str,
     part: str,
     succeeded: bool,
+    unconfirmed: bool = False,
     error: str | None = None,
     content: Mapping[str, Any] | None = None,
     now: datetime | None = None,
@@ -1248,6 +1396,7 @@ def mark_delivery_status(
         target_umo: Full unified message origin.
         part: ``text`` or ``image``.
         succeeded: Whether AstrBot accepted the delivery.
+        unconfirmed: A platform call ended without a positive or negative receipt.
         error: Optional sanitized failure summary.
         content: Optional snapshot of the attempted delivery.
         now: Attempt time.
@@ -1276,7 +1425,11 @@ def mark_delivery_status(
         "event_fingerprint": str(event_fingerprint_value),
         "target_umo": str(target_umo),
         "part": part,
-        "status": "success" if succeeded else "failed",
+        "status": "success"
+        if succeeded
+        else "unconfirmed"
+        if unconfirmed
+        else "failed",
         "attempts": max(0, attempts) + 1,
         "first_attempt_at": (
             previous.get("first_attempt_at", timestamp)
@@ -1285,7 +1438,13 @@ def mark_delivery_status(
         ),
         "last_attempt_at": timestamp,
         "delivered_at": delivered_at,
-        "error": None if succeeded else str(error or "未知錯誤")[:500],
+        "error": (
+            None
+            if succeeded
+            else str(error or ("平台未確認是否送達。" if unconfirmed else "未知錯誤"))[
+                :500
+            ]
+        ),
     }
     if content is not None:
         result[key]["content"] = dict(content)
@@ -1484,6 +1643,24 @@ def _event_category(event: Any) -> str:
     return _CATEGORY_ALIASES.get(value, _CATEGORY_ALIASES.get(value.lower(), "other"))
 
 
+def _event_issue_at(event: Any) -> Any:
+    """Avoid relabeling an event's onset or earthquake origin as an issue time."""
+    issued = _value(event, "issue_at", default=None)
+    if issued is not None:
+        return issued
+    return _value(event, "published_at", "published_time", "sent_at", default=None)
+
+
+def _alert_display_areas(event: Any) -> list[str]:
+    """Prefer original CAP area descriptions over a county routing projection."""
+    areas = _value(event, "display_areas", default=None)
+    if areas:
+        display = _event_areas({"areas": areas})
+        if display:
+            return display
+    return _event_areas(event)
+
+
 def _event_areas(event: Any) -> list[str]:
     """Extract non-empty affected-area strings from an event.
 
@@ -1668,11 +1845,12 @@ def _canonical_event_time(value: Any) -> str:
     return parsed.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _display_time(value: Any) -> str:
+def _display_time(value: Any, *, seconds: bool = False) -> str:
     """Format one timestamp for Traditional Chinese user messages.
 
     Args:
         value: Datetime or timestamp text.
+        seconds: Include seconds for earthquake origin times.
 
     Returns:
         Taipei-local display time or the untouched source text.
@@ -1680,7 +1858,64 @@ def _display_time(value: Any) -> str:
     parsed = _parse_datetime(value)
     if parsed is None:
         return str(value or "未提供").strip()
-    return _as_taipei(parsed).strftime("%Y/%m/%d %H:%M")
+    pattern = "%Y/%m/%d %H:%M:%S" if seconds else "%Y/%m/%d %H:%M"
+    return _as_taipei(parsed).strftime(pattern)
+
+
+def _display_alert_title(event: Any, published: Any) -> str:
+    """Drop duplicate RSS timestamps without dropping the cancellation verb."""
+    title = str(_value(event, "title", "headline", default="") or "").strip()
+    title = re.sub(
+        r"^(?:交通部)?中央氣象署(?:\s*[|｜:：\-－—]\s*|\s+|發布|發佈)", "", title
+    )
+    issue = _parse_datetime(published)
+    if issue:
+        issue = _as_taipei(issue)
+        prefix = (
+            rf"^0?{issue.month}\s*/\s*0?{issue.day}\s+0?{issue.hour}\s*:\s*{issue.minute:02d}"
+            r"(?:\s*:\s*[0-9]{2})?\s*(?:(?:發布|發佈)\s*[:：\-－—|｜]?\s*|(?=解除|取消|撤銷|結束|終止))"
+        )
+        title = re.sub(prefix, "", title, count=1)
+    return title.strip()
+
+
+def _earthquake_details(event: Any, description: str) -> list[str]:
+    """List only structured earthquake details absent from the official prose."""
+    fields = (
+        ("規模", _value(event, "magnitude")),
+        ("震央", _value(event, "location", "epicenter")),
+        ("深度", _value(event, "depth_km")),
+        ("最大震度", _value(event, "max_intensity")),
+    )
+    body = _canonical_fingerprint_text(description)
+    extra = []
+    for label, value in fields:
+        if value in (None, ""):
+            continue
+        text = str(value).strip()
+        token = _canonical_fingerprint_text(text)
+        if token and label == "震央" and token in body:
+            continue
+        if token and re.search(
+            rf"{label}(?:為|達)?{re.escape(token)}(?![0-9.強弱])", body
+        ):
+            continue
+        if label == "深度" and re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", text):
+            text += " 公里"
+        extra.append(f"{label}：{text}")
+    return ["｜".join(extra[start : start + 2]) for start in range(0, len(extra), 2)]
+
+
+def _display_forecast_range(start: Any, end: Any) -> str:
+    """Shorten dates without obscuring a date change or replacing RSS labels."""
+    first, last = _parse_datetime(start), _parse_datetime(end)
+    if first and last:
+        first, last = _as_taipei(first), _as_taipei(last)
+        pattern = "%m/%d %H:%M" if first.year == last.year else "%Y/%m/%d %H:%M"
+        end_pattern = "%H:%M" if first.date() == last.date() else pattern
+        return f"{first.strftime(pattern)}－{last.strftime(end_pattern)}"
+    times = [_display_time(value) for value in (start, end) if value]
+    return "－".join(times) or "預報時段未提供"
 
 
 def _clean_url(value: str) -> str:
@@ -1690,10 +1925,32 @@ def _clean_url(value: str) -> str:
         value: URL to display.
 
     Returns:
-        URL without query string or fragment.
+        URL without private query components, preserving a verified tsunami key.
     """
-    parts = urlsplit(value.strip())
-    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    try:
+        parts = urlsplit(value.strip())
+    except ValueError:
+        return ""
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or "@" in parts.netloc
+    ):
+        return ""
+    query = ""
+    if (
+        parts.scheme == "https"
+        and parts.netloc.lower() in {"scweb.cwa.gov.tw", "scweb.cwa.gov.tw:443"}
+        and parts.path == "/zh-tw/tsunami/details"
+    ):
+        codes = [
+            v
+            for k, v in parse_qsl(parts.query, keep_blank_values=True)
+            if k == "fileString"
+        ]
+        if len(codes) == 1 and re.fullmatch(r"[0-9]{8}", codes[0]):
+            query = f"fileString={codes[0]}"
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, query, ""))
 
 
 def _split_long_segment(segment: str, limit: int) -> list[str]:
@@ -1801,6 +2058,7 @@ __all__ = [
     "due_forecast_slots",
     "effective_api_key",
     "event_fingerprint",
+    "event_identity_keys",
     "event_is_recent",
     "event_was_seen",
     "filter_subscriptions",
