@@ -1637,7 +1637,7 @@ class CWAClient:
                 trust_env=True,
                 headers={
                     "Accept-Encoding": "gzip, deflate",
-                    "User-Agent": "astrbot-plugin-cwa-alert/0.1.10",
+                    "User-Agent": "astrbot-plugin-cwa-alert/0.2.0",
                 },
             )
         if self._session.closed:

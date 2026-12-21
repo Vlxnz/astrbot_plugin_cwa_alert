@@ -75,6 +75,18 @@ const dom = {
   apiKeyInput: document.getElementById("api-key-input"),
   clearApiKeyInput: document.getElementById("clear-api-key-input"),
   apiKeyState: document.getElementById("api-key-state"),
+  adminNotificationsInput: document.getElementById("admin-notifications-input"),
+  adminTargetInput: document.getElementById("admin-target-input"),
+  selectVisibleGroups: document.getElementById("select-visible-groups"),
+  batchTemplateInput: document.getElementById("batch-template-input"),
+  saveTemplateButton: document.getElementById("save-template-button"),
+  applyTemplateButton: document.getElementById("apply-template-button"),
+  deleteTemplateButton: document.getElementById("delete-template-button"),
+  templateDialog: document.getElementById("template-dialog"),
+  templateForm: document.getElementById("template-form"),
+  templateNameInput: document.getElementById("template-name-input"),
+  templateDescription: document.getElementById("template-description"),
+  templateCancel: document.getElementById("template-cancel"),
   groupSearch: document.getElementById("group-search"),
   groupFilter: document.getElementById("group-filter"),
   rulesContainer: document.getElementById("rules-container"),
@@ -130,6 +142,8 @@ const state = {
   dirty: false,
   busy: false,
   toastTimer: null,
+  selectedTargets: new Set(),
+  templateSourceTarget: null,
 };
 
 function createElement(tagName, className = "", text = "") {
@@ -214,6 +228,7 @@ function setBusy(value) {
   dom.ruleSave.disabled = value || !state.draftDirty;
   dom.ruleCancel.disabled = value;
   dom.ruleClose.disabled = value;
+  if (state.settings) updateBatchActions();
 }
 
 function showError(message, label = "載入失敗") {
@@ -284,6 +299,20 @@ function normalizeSettings(raw) {
         .slice(0, 4),
       alert_types: asArray(subscription?.alert_types).map(String),
       media_types: asArray(subscription?.media_types).map(String),
+      weather_card_enabled: subscription?.weather_card_enabled === true,
+    })),
+    admin_notifications_enabled: settings.admin_notifications_enabled === true,
+    admin_notify_target_umo: String(settings.admin_notify_target_umo || ""),
+    subscription_templates: asArray(settings.subscription_templates).map((template) => ({
+      id: String(template?.id || ""),
+      name: String(template?.name || ""),
+      enabled: template?.enabled !== false,
+      cities: asArray(template?.cities).map(String),
+      forecast_enabled: template?.forecast_enabled === true,
+      forecast_times: asArray(template?.forecast_times).map(String).slice(0, 4),
+      alert_types: asArray(template?.alert_types).map(String),
+      media_types: asArray(template?.media_types).map(String),
+      weather_card_enabled: template?.weather_card_enabled === true,
     })),
   };
 }
@@ -298,6 +327,7 @@ function defaultSubscription(target) {
     forecast_times: ["07:30", "18:30"],
     alert_types: [],
     media_types: [],
+    weather_card_enabled: false,
   };
 }
 
@@ -336,6 +366,20 @@ function applyState(payload) {
   dom.enabledInput.checked = state.settings.enabled;
   dom.sourceModeInput.value = state.settings.source_mode;
   dom.pollIntervalInput.value = String(state.settings.poll_interval_seconds);
+  dom.adminNotificationsInput.checked = state.settings.admin_notifications_enabled;
+  dom.adminTargetInput.replaceChildren(new Option("請選擇已登記群組", ""));
+  for (const target of state.targets) {
+    dom.adminTargetInput.add(new Option(targetLabel(target), target.target_umo));
+  }
+  dom.adminTargetInput.value = state.settings.admin_notify_target_umo;
+  dom.adminTargetInput.disabled = state.targets.length === 0;
+  dom.batchTemplateInput.replaceChildren(new Option("選擇範本", ""));
+  for (const template of state.settings.subscription_templates) {
+    dom.batchTemplateInput.add(new Option(template.name, template.id));
+  }
+  state.selectedTargets = new Set(
+    [...state.selectedTargets].filter((targetId) => state.targets.some((target) => target.id === targetId)),
+  );
   dom.apiKeyInput.value = "";
   dom.clearApiKeyInput.checked = false;
   const keyConfigured =
@@ -437,6 +481,13 @@ function renderSourceDetail() {
   appendDetail("API 連續失敗", String(source.api_consecutive_failures || 0));
   appendDetail("API 最近成功", formatTime(source.last_api_success_at));
   appendDetail("RSS 最近成功", formatTime(source.last_rss_success_at));
+  const typhoon = source.typhoon_tracker;
+  if (typhoon && typeof typhoon === "object") {
+    appendDetail(
+      "颱風追蹤",
+      `${typhoon.status || "狀態未知"}${typhoon.bulletin_no ? ` · ${typhoon.bulletin_no}` : ""} · ${formatTime(typhoon.updated_at)}`,
+    );
+  }
   appendDetail("最近切換", formatTime(source.last_switch_at));
   if (source.last_api_error) appendDetail("API 錯誤", String(source.last_api_error));
   if (source.last_rss_error) appendDetail("RSS 錯誤", String(source.last_rss_error));
@@ -629,8 +680,26 @@ function renderRule(subscription, target, onChange) {
     createElement("p", "option-label", "臺灣時間，每天最多四次。"),
     createTimeList(subscription, onChange),
   );
+  const weatherCardToggle = createElement("label", "checkbox-option weather-card-toggle");
+  const weatherCardInput = document.createElement("input");
+  weatherCardInput.type = "checkbox";
+  weatherCardInput.checked = subscription.weather_card_enabled;
+  weatherCardInput.disabled = !subscription.forecast_enabled;
+  weatherCardToggle.append(
+    weatherCardInput,
+    createElement("span", "", "在天氣訊息中附加圖片卡片"),
+  );
+  weatherCardInput.addEventListener("change", () => {
+    subscription.weather_card_enabled = weatherCardInput.checked;
+    onChange();
+  });
+  forecastSection.append(
+    weatherCardToggle,
+    createElement("p", "option-label", "圖片卡片產生失敗時仍會傳送文字預報。"),
+  );
   forecastInput.addEventListener("change", () => {
     subscription.forecast_enabled = forecastInput.checked;
+    weatherCardInput.disabled = !subscription.forecast_enabled;
     if (subscription.forecast_enabled && subscription.forecast_times.length === 0) {
       subscription.forecast_times.push("07:30");
     }
@@ -671,6 +740,8 @@ function renderRules() {
   });
   dom.rulesSummary.textContent = `${matches.length}／${state.targets.length} 個群組`;
   const page = listPage("group", matches, 12);
+  updateBatchActions();
+  dom.selectVisibleGroups.checked = page.length > 0 && page.every((target) => state.selectedTargets.has(target.id));
   if (page.length === 0) {
     dom.rulesContainer.append(emptyState(state.targets.length
       ? "找不到符合條件的群組，請調整搜尋或篩選條件。"
@@ -680,15 +751,31 @@ function renderRules() {
   for (const target of page) {
     const rule = rules.get(target.target_umo) || defaultSubscription(target);
     const row = createElement("div", "group-row");
+    row.dataset.targetId = target.id;
     const info = createElement("div", "group-info");
+    const select = document.createElement("input");
+    select.type = "checkbox";
+    select.className = "group-select";
+    select.checked = state.selectedTargets.has(target.id);
+    select.setAttribute("aria-label", `選取${targetLabel(target)}`);
+    select.addEventListener("change", () => {
+      if (select.checked) state.selectedTargets.add(target.id);
+      else state.selectedTargets.delete(target.id);
+      updateBatchActions();
+      dom.selectVisibleGroups.checked = [...dom.rulesContainer.querySelectorAll(".group-select")]
+        .every((input) => input.checked);
+    });
     const name = createElement("div", "target-name", targetLabel(target));
     name.title = targetLabel(target);
-    info.append(name, createElement("div", "metadata-text", [
+    const identity = createElement("div", "group-identity");
+    identity.append(select, name);
+    info.append(identity, createElement("div", "metadata-text", [
       target.platform_type || target.platform_id, target.group_id,
     ].filter(Boolean).join(" · ")));
     const content = createElement("div", "group-content");
     const summary = [
       rule.forecast_enabled ? `天氣 ${rule.forecast_times.join("、")}` : "",
+      rule.weather_card_enabled ? "含圖片卡片" : "",
       rule.alert_types.length ? `${rule.alert_types.length} 種警報` : "",
       rule.media_types.length ? `${rule.media_types.length} 種圖資` : "",
     ].filter(Boolean);
@@ -706,13 +793,37 @@ function renderRules() {
     if (tone !== "success" && reason) {
       status.append(createElement("p", "metadata-text", reason));
     }
+    const actions = createElement("div", "group-row-actions");
+    const diagnose = createElement("button", "button button-secondary button-small", "為何沒播報");
+    diagnose.type = "button";
+    diagnose.addEventListener("click", () => diagnoseTarget(target));
     const edit = createElement("button", "button button-secondary button-small", "編輯");
     edit.type = "button";
     edit.setAttribute("aria-label", `編輯${targetLabel(target)}`);
     edit.addEventListener("click", () => openRule(rule, target));
-    row.append(info, content, status, edit);
+    actions.append(diagnose, edit);
+    row.append(info, content, status, actions);
     dom.rulesContainer.append(row);
   }
+}
+
+function updateBatchActions() {
+  dom.applyTemplateButton.disabled =
+    state.selectedTargets.size === 0 || !dom.batchTemplateInput.value || state.busy;
+  dom.saveTemplateButton.disabled = state.selectedTargets.size !== 1 || state.busy;
+  dom.deleteTemplateButton.disabled = !dom.batchTemplateInput.value || state.busy;
+}
+
+function renderTemplateOptions() {
+  const selected = dom.batchTemplateInput.value;
+  dom.batchTemplateInput.replaceChildren(new Option("選擇範本", ""));
+  for (const template of state.settings.subscription_templates) {
+    dom.batchTemplateInput.add(new Option(template.name, template.id));
+  }
+  if (state.settings.subscription_templates.some((item) => item.id === selected)) {
+    dom.batchTemplateInput.value = selected;
+  }
+  updateBatchActions();
 }
 
 function openRule(rule, target) {
@@ -775,6 +886,9 @@ async function saveRule() {
       source_mode: settings.source_mode,
       poll_interval_seconds: settings.poll_interval_seconds,
       subscriptions,
+      admin_notifications_enabled: settings.admin_notifications_enabled,
+      admin_notify_target_umo: settings.admin_notify_target_umo,
+      subscription_templates: settings.subscription_templates,
     });
     if (result?.ok === false) throw new Error(result.message || "群組儲存失敗");
     state.revision = Number(result?.revision || state.revision + 1);
@@ -925,6 +1039,7 @@ function buildSettingsPayload() {
     ).slice(0, 4),
     alert_types: Array.from(new Set(subscription.alert_types)),
     media_types: Array.from(new Set(subscription.media_types)),
+    weather_card_enabled: Boolean(subscription.weather_card_enabled),
   }));
 
   const payload = {
@@ -933,6 +1048,9 @@ function buildSettingsPayload() {
     source_mode: dom.sourceModeInput.value,
     poll_interval_seconds: pollInterval,
     subscriptions,
+    admin_notifications_enabled: dom.adminNotificationsInput.checked,
+    admin_notify_target_umo: dom.adminTargetInput.value,
+    subscription_templates: state.settings.subscription_templates,
   };
 
   const apiKey = dom.apiKeyInput.value.trim();
@@ -947,6 +1065,10 @@ function validateSettings(payload) {
   }
   if (payload.poll_interval_seconds < 60 || payload.poll_interval_seconds > 600) {
     return "輪詢間隔必須介於 60 至 600 秒。";
+  }
+  if (payload.admin_notifications_enabled &&
+      !new Set(state.targets.map((target) => target.target_umo)).has(payload.admin_notify_target_umo)) {
+    return "啟用管理員異常通知時，請選擇一個已登記群組。";
   }
 
   const registeredUmos = new Set(state.targets.map((target) => target.target_umo));
@@ -1112,6 +1234,7 @@ async function previewSubscription(subscription, kind) {
         target_umo: subscription.target_umo,
         cities: subscription.cities,
         alert_types: subscription.alert_types,
+        weather_card_enabled: subscription.weather_card_enabled,
       },
       source: "current",
     });
@@ -1120,6 +1243,14 @@ async function previewSubscription(subscription, kind) {
     dom.previewMeta.textContent = `依目前編輯的規則 · ${sourceLabel(result?.source)} · ${formatTime(result?.generated_at)}`;
     if (result?.warning) {
       dom.previewContent.append(emptyState(result.warning));
+    }
+    if (typeof result?.weather_card === "string" &&
+        result.weather_card.startsWith("data:image/png;base64,")) {
+      const image = document.createElement("img");
+      image.className = "weather-card-preview";
+      image.alt = "天氣預報圖片卡片預覽";
+      image.src = result.weather_card;
+      dom.previewContent.append(image);
     }
     const messages = asArray(result?.messages);
     if (messages.length === 0) {
@@ -1135,6 +1266,143 @@ async function previewSubscription(subscription, kind) {
     if (!dom.previewDialog.open || id !== state.previewId) return;
     dom.previewMeta.textContent = "預覽失敗";
     dom.previewContent.append(emptyState(error?.message || String(error)));
+  }
+}
+
+async function diagnoseTarget(target) {
+  if (state.busy) return;
+  const id = ++state.previewId;
+  dom.previewTitle.textContent = `「${targetLabel(target)}」播報診斷`;
+  dom.previewMeta.textContent = "檢查設定與最新警報中…";
+  dom.previewContent.replaceChildren();
+  dom.previewDialog.showModal();
+  try {
+    const result = await apiPost("diagnose", { target_id: targetId(target) });
+    if (!dom.previewDialog.open || id !== state.previewId) return;
+    if (result?.ok === false) throw new Error(result.message || "診斷失敗");
+    dom.previewMeta.textContent = `${sourceLabel(result.source)} · ${formatTime(result.checked_at)}`;
+    const checks = createElement("ul", "diagnostic-checks");
+    for (const item of asArray(result.checks)) checks.append(createElement("li", "", item));
+    dom.previewContent.append(checks);
+    for (const event of asArray(result.events)) {
+      const card = createElement("article", "diagnostic-event");
+      card.append(
+        createElement("strong", "", event.title || "警報"),
+        createElement("div", "metadata-text", [event.category, formatTime(event.published_at)].filter(Boolean).join(" · ")),
+        createElement("p", "", event.reason || "沒有診斷結果。"),
+      );
+      dom.previewContent.append(card);
+    }
+    if (!result.events?.length) {
+      dom.previewContent.append(emptyState("最近沒有可檢查的警報事件；天氣排程狀態請查看服務診斷。"));
+    }
+  } catch (error) {
+    if (dom.previewDialog.open && id === state.previewId) {
+      dom.previewMeta.textContent = "診斷失敗";
+      dom.previewContent.replaceChildren(emptyState(error?.message || String(error)));
+    }
+  }
+}
+
+function beginSaveTemplate() {
+  if (state.selectedTargets.size !== 1) return showToast("請只選取一個已設定群組，作為範本來源。");
+  const targetIdValue = [...state.selectedTargets][0];
+  const target = state.targets.find((item) => item.id === targetIdValue);
+  const rule = state.settings.subscriptions.find((item) => item.target_umo === target?.target_umo);
+  if (!target || !rule) return showToast("來源群組尚未設定訂閱規則。");
+  state.templateSourceTarget = target;
+  dom.templateDescription.textContent = `將複製「${targetLabel(target)}」的縣市、天氣時刻、警報與圖資設定。`;
+  dom.templateNameInput.value = "";
+  dom.templateDialog.showModal();
+  dom.templateNameInput.focus();
+}
+
+async function saveSelectedTemplate(event) {
+  event.preventDefault();
+  const target = state.templateSourceTarget;
+  const rule = state.settings.subscriptions.find((item) => item.target_umo === target?.target_umo);
+  const name = dom.templateNameInput.value.trim();
+  if (!rule || !name) return showToast("請輸入範本名稱。");
+  const template = {
+    id: makeId(), name, enabled: rule.enabled, cities: [...rule.cities],
+    forecast_enabled: rule.forecast_enabled, forecast_times: [...rule.forecast_times],
+    alert_types: [...rule.alert_types], media_types: [...rule.media_types],
+    weather_card_enabled: rule.weather_card_enabled,
+  };
+  setBusy(true);
+  try {
+    const result = await apiPost("templates/save", { revision: state.revision, template });
+    if (result?.ok === false) throw new Error(result.message || "範本儲存失敗");
+    state.revision = Number(result.revision || state.revision + 1);
+    state.settings.revision = state.revision;
+    state.settings.subscription_templates = asArray(result.templates);
+    dom.templateDialog.close();
+    renderTemplateOptions();
+    dom.revisionLabel.textContent = `設定版本 ${state.revision}`;
+    showToast("訂閱範本已儲存。");
+  } catch (error) {
+    showToast(error?.message || String(error));
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function applySelectedTemplate() {
+  const templateId = dom.batchTemplateInput.value;
+  if (!templateId || !state.selectedTargets.size || state.busy) return;
+  const template = state.settings.subscription_templates.find((item) => item.id === templateId);
+  const selected = state.targets.filter((target) => state.selectedTargets.has(target.id));
+  if (!template || !selected.length) return;
+  const accepted = await requestConfirmation(
+    "批次套用訂閱範本",
+    `將「${template.name}」套用到 ${selected.length} 個選取群組，並覆蓋這些群組目前的訂閱設定。`,
+    "確認套用",
+  );
+  if (!accepted) return;
+  setBusy(true);
+  try {
+    const result = await apiPost("templates/apply", {
+      revision: state.revision, template_id: templateId,
+      target_ids: selected.map((target) => target.id),
+    });
+    if (result?.ok === false) throw new Error(result.message || "批次套用失敗");
+    state.selectedTargets.clear();
+    showToast(result.message || "範本已套用。");
+    await loadState(true);
+  } catch (error) {
+    showToast(error?.message || String(error));
+  } finally {
+    setBusy(false);
+  }
+}
+
+async function deleteSelectedTemplate() {
+  const templateId = dom.batchTemplateInput.value;
+  const template = state.settings.subscription_templates.find((item) => item.id === templateId);
+  if (!template || state.busy) return;
+  const accepted = await requestConfirmation(
+    "刪除訂閱範本",
+    `確定刪除「${template.name}」？已套用到群組的設定不會變更。`,
+    "刪除範本",
+  );
+  if (!accepted) return;
+  setBusy(true);
+  try {
+    const result = await apiPost("templates/delete", {
+      revision: state.revision, template_id: templateId,
+    });
+    if (result?.ok === false) throw new Error(result.message || "範本刪除失敗");
+    state.revision = Number(result.revision || state.revision + 1);
+    state.settings.revision = state.revision;
+    state.settings.subscription_templates = asArray(result.templates);
+    dom.batchTemplateInput.value = "";
+    renderTemplateOptions();
+    dom.revisionLabel.textContent = `設定版本 ${state.revision}`;
+    showToast("訂閱範本已刪除。");
+  } catch (error) {
+    showToast(error?.message || String(error));
+  } finally {
+    setBusy(false);
   }
 }
 
@@ -1261,6 +1529,23 @@ function bindEvents() {
     state.groupPage = 0;
     renderRules();
   });
+  dom.selectVisibleGroups.addEventListener("change", () => {
+    for (const row of dom.rulesContainer.querySelectorAll(".group-row")) {
+      const targetIdValue = row.dataset.targetId;
+      const checkbox = row.querySelector(".group-select");
+      if (!targetIdValue || !checkbox) continue;
+      checkbox.checked = dom.selectVisibleGroups.checked;
+      if (checkbox.checked) state.selectedTargets.add(targetIdValue);
+      else state.selectedTargets.delete(targetIdValue);
+    }
+    updateBatchActions();
+  });
+  dom.batchTemplateInput.addEventListener("change", updateBatchActions);
+  dom.saveTemplateButton.addEventListener("click", beginSaveTemplate);
+  dom.applyTemplateButton.addEventListener("click", applySelectedTemplate);
+  dom.deleteTemplateButton.addEventListener("click", deleteSelectedTemplate);
+  dom.templateCancel.addEventListener("click", () => dom.templateDialog.close());
+  dom.templateForm.addEventListener("submit", saveSelectedTemplate);
   for (const filter of [dom.deliveryGroup, dom.deliveryFilter, dom.deliveryKind]) {
     filter.addEventListener("change", () => {
       state.deliveryPage = 0;
@@ -1279,6 +1564,8 @@ function bindEvents() {
   }
 
   dom.enabledInput.addEventListener("input", () => markChanged());
+  dom.adminNotificationsInput.addEventListener("input", () => markChanged());
+  dom.adminTargetInput.addEventListener("input", () => markChanged());
   dom.clearApiKeyInput.addEventListener("input", () => {
     dom.apiKeyInput.disabled = state.apiKeyFromEnvironment || dom.clearApiKeyInput.checked;
   });

@@ -50,6 +50,16 @@
               </select>
               <span id="rules-summary" class="metadata-text"></span>
             </div>
+            <div class="batch-toolbar">
+              <label class="checkbox-option"><input id="select-visible-groups" type="checkbox"><span>選取本頁群組</span></label>
+              <label class="field batch-template-field">
+                <span>訂閱範本</span>
+                <select id="batch-template-input"><option value="">選擇範本</option></select>
+              </label>
+              <button id="save-template-button" class="button button-secondary button-small" type="button">將單一群組存為範本</button>
+              <button id="apply-template-button" class="button button-primary button-small" type="button" disabled>套用至選取群組</button>
+              <button id="delete-template-button" class="button button-secondary button-small" type="button" disabled>刪除範本</button>
+            </div>
             <div class="group-columns" aria-hidden="true">
               <span>群組與平台</span><span>播報內容</span><span>狀態</span><span>操作</span>
             </div>
@@ -94,6 +104,14 @@
                 <label class="field field-inline field-clear-key">
                   <span>清除既有授權碼</span>
                   <input id="clear-api-key-input" type="checkbox">
+                </label>
+                <label class="field field-inline">
+                  <span>服務異常時通知管理員群組</span>
+                  <input id="admin-notifications-input" type="checkbox">
+                </label>
+                <label class="field">
+                  <span>通知目標</span>
+                  <select id="admin-target-input"><option value="">請選擇已登記群組</option></select>
                 </label>
               </div>
               <h3 class="panel-heading">自動輪詢狀態</h3>
@@ -210,6 +228,18 @@
         <button id="preview-close" class="icon-button" type="button" aria-label="關閉">×</button>
       </div>
       <div id="preview-content" class="preview-content"></div>
+    </dialog>
+
+    <dialog id="template-dialog" class="dialog dialog-confirm" aria-labelledby="template-title">
+      <form id="template-form">
+        <h2 id="template-title">儲存訂閱範本</h2>
+        <p id="template-description" class="panel-hint"></p>
+        <label class="field"><span>範本名稱</span><input id="template-name-input" maxlength="40" required></label>
+        <div class="dialog-actions">
+          <button id="template-cancel" class="button button-secondary" type="button">取消</button>
+          <button id="template-save" class="button button-primary" type="submit">儲存範本</button>
+        </div>
+      </form>
     </dialog>
 
     <div id="toast" class="toast" role="status" hidden></div>

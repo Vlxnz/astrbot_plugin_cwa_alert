@@ -130,6 +130,29 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(result["api_key_suffix"], "cret")
         self.assertTrue(result["api_key_from_environment"])
 
+    def test_subscription_template_and_admin_notice_settings_are_validated(self) -> None:
+        template = {
+            "id": "template-1",
+            "name": "北部天氣",
+            "cities": ["臺北市", "新北市"],
+            "forecast_enabled": True,
+            "forecast_times": ["07:30"],
+            "alert_types": ["rain"],
+            "weather_card_enabled": True,
+        }
+        settings = service.normalize_settings(
+            {
+                "subscription_templates": [template],
+                "admin_notifications_enabled": True,
+                "admin_notify_target_umo": "qq:group:ops",
+            }
+        )
+        self.assertEqual(settings["subscription_templates"][0]["name"], "北部天氣")
+        self.assertTrue(settings["subscription_templates"][0]["weather_card_enabled"])
+        self.assertEqual(settings["admin_notify_target_umo"], "qq:group:ops")
+        with self.assertRaisesRegex(service.ValidationError, "請先選擇通知群組"):
+            service.normalize_settings({"admin_notifications_enabled": True})
+
     def test_known_targets_rejects_orphan_subscription(self) -> None:
         payload = {
             "subscriptions": [
@@ -560,7 +583,7 @@ class EventTests(unittest.TestCase):
 
         self.assertTrue(text.startswith("【中央氣象署｜海上陸上颱風警報】"))
         self.assertIn("2026/07/12 08:30", text)
-        self.assertIn("影響區域：臺北市、新北市", text)
+        self.assertNotIn("影響區域：", text)
         self.assertIn("https://www.cwa.gov.tw/warning", text)
         self.assertEqual(text.splitlines()[-1], "https://www.cwa.gov.tw/warning")
         self.assertNotIn("官方連結：", text)
@@ -568,6 +591,34 @@ class EventTests(unittest.TestCase):
         self.assertNotIn("生效時間：", text)
         self.assertNotIn("到期時間：", text)
         self.assertNotIn("資料來源：", text)
+
+    def test_weather_card_generates_valid_png_without_locale_fonts(self) -> None:
+        import tempfile
+
+        from PIL import Image
+
+        forecast = ForecastFixture(
+            city="臺北市",
+            periods=[
+                PeriodFixture(
+                    "2026-12-21 06:00",
+                    "2026-12-21 18:00",
+                    "多雲",
+                    20,
+                    18,
+                    24,
+                    "舒適",
+                )
+            ],
+            issued_at="2026-12-21T05:30:00+08:00",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weather.png"
+            service.save_weather_card([forecast], path)
+            with Image.open(path) as image:
+                self.assertEqual(image.format, "PNG")
+                self.assertEqual(image.size[0], 1120)
+                self.assertGreater(image.size[1], 146)
 
     def test_alert_formatter_omits_redundant_category_title(self) -> None:
         text = service.format_alert_event({"category": "typhoon", "title": "颱風"})
@@ -603,7 +654,7 @@ class EventTests(unittest.TestCase):
         )
         self.assertIn("07/12 06:00 解除海上陸上颱風警報", changed_issue)
 
-    def test_short_warning_preserves_original_scope_and_official_instruction(
+    def test_short_warning_omits_scope_and_instruction_for_concise_output(
         self,
     ) -> None:
         text = service.format_alert_event(
@@ -614,14 +665,17 @@ class EventTests(unittest.TestCase):
                 "expires_at": "2026-07-12T09:00:00+08:00",
                 "areas": ["新北市"],
                 "display_areas": ["新北市烏來區、坪林區"],
-                "description": "對流發展旺盛。",
+                "description": "對流發展旺盛。\n二、注意(警戒)事項\n黃色燈號：請小心強風。",
                 "instruction": "請勿前往河邊。",
             }
         )
         self.assertTrue(text.startswith("【中央氣象署｜大雷雨即時訊息】"))
-        self.assertIn("影響區域：新北市烏來區、坪林區", text)
-        self.assertIn("警示至：2026/07/12 09:00", text)
-        self.assertIn("官方指引：請勿前往河邊。", text)
+        self.assertIn("對流發展旺盛。", text)
+        self.assertNotIn("新北市烏來區", text)
+        self.assertNotIn("警示至：", text)
+        self.assertNotIn("官方指引：", text)
+        self.assertNotIn("請小心強風", text)
+        self.assertNotIn("請勿前往河邊", text)
 
     def test_earthquake_origin_is_not_relabeled_as_issue_time(self) -> None:
         text = service.format_alert_event(

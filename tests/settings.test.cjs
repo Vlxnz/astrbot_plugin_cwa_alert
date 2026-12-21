@@ -13,6 +13,8 @@ const app = read("app.js");
 class Element extends EventTarget {
   children = [];
   attributes = new Map();
+  dataset = {};
+  className = "";
   classList = { add() {} };
   value = "";
   textContent = "";
@@ -45,6 +47,20 @@ class Element extends EventTarget {
       if (match) return match;
     }
   }
+  querySelector(selector) {
+    return this.find((item) => selector.startsWith(".") &&
+      String(item.className || "").split(/\s+/).includes(selector.slice(1)));
+  }
+  querySelectorAll(selector) {
+    const found = [];
+    const visit = (item) => {
+      if (selector.startsWith(".") &&
+          String(item.className || "").split(/\s+/).includes(selector.slice(1))) found.push(item);
+      for (const child of item.children) visit(child);
+    };
+    for (const child of this.children) visit(child);
+    return found;
+  }
 }
 
 async function mount(reply = () => ({ ok: true, revision: 8 })) {
@@ -68,6 +84,7 @@ async function mount(reply = () => ({ ok: true, revision: 8 })) {
   const subscriptions = targets.map(({ id, target_umo }) => ({
     id, target_umo, enabled: true, cities: ["臺北市"], alert_types: ["typhoon"],
     forecast_enabled: true, forecast_times: ["07:30"], media_types: [],
+    weather_card_enabled: false,
   }));
   const snapshot = {
     revision: 7, targets, source_state: { active_source: "rss" },
@@ -140,6 +157,8 @@ test("saving one group preserves other rules and global drafts, then advances re
   assert.equal(ids["rule-dialog"].open, false);
   assert.deepEqual(calls, [["settings", {
     revision: 7, enabled: true, source_mode: "auto", poll_interval_seconds: 120,
+    admin_notifications_enabled: false, admin_notify_target_umo: "",
+    subscription_templates: [],
     subscriptions: [{ ...subscriptions[0], cities: ["臺北市", "桃園市"] }, subscriptions[1]],
   }]]);
   await ids["save-button"].fire();
@@ -173,7 +192,7 @@ test("preview uses draft cities and both national and local alerts without savin
   await editor.find((el) => el.textContent === "預覽警報").fire();
   assert.deepEqual(calls, [["preview", {
     kind: "alerts", source: "current",
-    rule: { target_umo: "bot:GroupMessage:0", cities: ["臺北市", "桃園市"], alert_types: ["typhoon", "rain"] },
+    rule: { target_umo: "bot:GroupMessage:0", cities: ["臺北市", "桃園市"], alert_types: ["typhoon", "rain"], weather_card_enabled: false },
   }]]);
   assert.equal(ids["preview-content"].text, "<notice>");
   await ids["preview-close"].fire();

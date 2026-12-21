@@ -796,8 +796,10 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         await plugin._poll_alerts()
         await plugin._poll_alerts()
 
-        plugin._send_text.assert_awaited_once()
-        self.assertIn("降級期間豪雨特報", plugin._send_text.await_args.args[1])
+        self.assertEqual(plugin._send_text.await_count, 2)
+        messages = [call.args[1] for call in plugin._send_text.await_args_list]
+        self.assertTrue(any("降級期間豪雨特報" in message for message in messages))
+        self.assertTrue(any("較早的地震" in message for message in messages))
         self.assertEqual(
             plugin._source_state[main.COMPLETE_API_ALERT_POLL_KEY],
             checkpoint.isoformat(),
@@ -1189,7 +1191,7 @@ class SourceHealthAndBaselineTests(unittest.IsolatedAsyncioTestCase):
         ]
         _enable_alerts(plugin)
         old_timestamp = (
-            datetime.now(timezone.utc) - main.timedelta(minutes=10)
+            datetime.now(timezone.utc) - main.timedelta(minutes=20)
         ).isoformat()
         event = main.AlertEvent(
             source="api",
@@ -1887,7 +1889,10 @@ class AlertReliabilityTests(unittest.IsolatedAsyncioTestCase):
         await self.dispatch(cancellation, self.event, neighbor)
         await self.plugin._retry_pending_alerts()
         self.assertEqual(len(self.context.sent), 3)
-        self.assertIn("大同區", self.context.sent[1][1].parts[0][1])
+        self.assertEqual(
+            self.context.sent[1][1].parts[0][1],
+            service.format_alert_event(neighbor),
+        )
         self.assertIn("解除", self.context.sent[2][1].parts[0][1])
         self.assertNotIn("retry_alert", self.record())
         self.assertEqual(len(self.plugin._seen_events), 3)
@@ -2041,6 +2046,82 @@ class AlertReliabilityTests(unittest.IsolatedAsyncioTestCase):
 
 class PluginPageTests(unittest.IsolatedAsyncioTestCase):
     """Validate group previews, diagnostics and settings changes."""
+
+    async def test_admin_service_notices_are_throttled_and_report_recovery(self) -> None:
+        context = StubContext()
+        context.platforms["qq"] = StubPlatform("aiocqhttp")
+        plugin = main.CWAAlertPlugin(context)
+        target = "qq:group:ops"
+        plugin._groups = [{"target_umo": target}]
+        plugin._settings.update(
+            {
+                "admin_notifications_enabled": True,
+                "admin_notify_target_umo": target,
+            }
+        )
+
+        await plugin._notify_admin_notice("警報輪詢", error="連線逾時")
+        await plugin._notify_admin_notice("警報輪詢", error="連線仍逾時")
+        await plugin._notify_admin_notice("警報輪詢", resolved=True)
+
+        self.assertEqual(len(context.sent), 2)
+        self.assertIn("氣象播報服務異常", context.sent[0][1].parts[0][1])
+        self.assertIn("氣象播報服務恢復", context.sent[1][1].parts[0][1])
+
+    async def test_subscription_template_can_be_saved_applied_and_deleted(self) -> None:
+        context = StubContext()
+        context.platforms["qq"] = StubPlatform("aiocqhttp")
+        plugin = main.CWAAlertPlugin(context)
+        targets = [
+            {"id": "one", "target_umo": "qq:group:one"},
+            {"id": "two", "target_umo": "qq:group:two"},
+        ]
+        plugin._groups = targets
+        template = {
+            "id": "template-1",
+            "name": "北部天氣",
+            "enabled": True,
+            "cities": ["臺北市"],
+            "forecast_enabled": True,
+            "forecast_times": ["07:30"],
+            "alert_types": ["rain"],
+            "media_types": [],
+            "weather_card_enabled": True,
+        }
+        STUB_REQUEST.payload = {"revision": 0, "template": template}
+        saved = (await plugin.page_save_template()).body
+        self.assertTrue(saved["ok"])
+        self.assertEqual(plugin._settings["revision"], 1)
+        STUB_REQUEST.payload = {
+            "revision": 1,
+            "template_id": "template-1",
+            "target_ids": ["one", "two"],
+        }
+        applied = (await plugin.page_apply_template()).body
+        self.assertEqual(applied["applied_count"], 2)
+        self.assertEqual(
+            [rule["target_umo"] for rule in plugin._settings["subscriptions"]],
+            ["qq:group:one", "qq:group:two"],
+        )
+        self.assertTrue(plugin._settings["subscriptions"][1]["weather_card_enabled"])
+        STUB_REQUEST.payload = {"revision": 2, "template_id": "template-1"}
+        deleted = (await plugin.page_delete_template()).body
+        self.assertEqual(deleted["templates"], [])
+
+    async def test_diagnose_does_not_fetch_when_global_broadcast_is_disabled(self) -> None:
+        plugin = main.CWAAlertPlugin(StubContext())
+        target = {"id": "one", "target_umo": "qq:group:one"}
+        plugin._groups = [target]
+        plugin._settings["subscriptions"] = [_subscription(target["target_umo"], "rain")]
+        plugin._fetch_alert_source = AsyncMock()
+        STUB_REQUEST.payload = {"target_id": "one"}
+
+        response = (await plugin.page_diagnose()).body
+
+        self.assertTrue(response["ok"])
+        self.assertEqual(response["events"], [])
+        self.assertIn("全域播報未啟用", response["checks"][0])
+        plugin._fetch_alert_source.assert_not_awaited()
 
     async def test_rule_preview_uses_draft_filters_without_sending_or_saving(
         self,

@@ -92,6 +92,9 @@ DEFAULT_SETTINGS = {
     "api_key": "",
     "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
     "subscriptions": [],
+    "admin_notifications_enabled": False,
+    "admin_notify_target_umo": "",
+    "subscription_templates": [],
 }
 
 _CITY_ALIASES = {
@@ -180,6 +183,9 @@ def default_settings() -> dict[str, Any]:
         "api_key": "",
         "poll_interval_seconds": DEFAULT_POLL_INTERVAL_SECONDS,
         "subscriptions": [],
+        "admin_notifications_enabled": False,
+        "admin_notify_target_umo": "",
+        "subscription_templates": [],
     }
 
 
@@ -321,6 +327,10 @@ def normalize_subscription(raw: Mapping[str, Any]) -> dict[str, Any]:
     ):
         raise ValidationError("官方圖資類型無效。")
 
+    weather_card_enabled = _normalize_bool(
+        raw.get("weather_card_enabled", False), "天氣圖片卡片狀態"
+    )
+
     return {
         "id": subscription_id,
         "target_umo": target_umo,
@@ -330,6 +340,40 @@ def normalize_subscription(raw: Mapping[str, Any]) -> dict[str, Any]:
         "forecast_times": forecast_times,
         "alert_types": alert_types,
         "media_types": list(dict.fromkeys(media_types)),
+        "weather_card_enabled": weather_card_enabled,
+    }
+
+
+def normalize_subscription_template(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a reusable group subscription template."""
+    if not isinstance(raw, Mapping):
+        raise ValidationError("訂閱範本必須是物件。")
+    template_id = _bounded_text(raw.get("id"), "範本識別碼", 64, required=True)
+    name = _bounded_text(raw.get("name"), "範本名稱", 40, required=True)
+    subscription = normalize_subscription(
+        {
+            "target_umo": f"template:{template_id}",
+            "enabled": raw.get("enabled", True),
+            "cities": raw.get("cities", []),
+            "forecast_enabled": raw.get("forecast_enabled", False),
+            "forecast_times": raw.get("forecast_times", list(DEFAULT_FORECAST_TIMES)),
+            "alert_types": raw.get("alert_types", []),
+            "media_types": raw.get("media_types", []),
+            "weather_card_enabled": raw.get("weather_card_enabled", False),
+        }
+    )
+    if not subscription["forecast_enabled"] and not subscription["alert_types"]:
+        raise ValidationError("訂閱範本至少要包含天氣或一種警報。")
+    return {
+        "id": template_id,
+        "name": name,
+        "enabled": subscription["enabled"],
+        "cities": subscription["cities"],
+        "forecast_enabled": subscription["forecast_enabled"],
+        "forecast_times": subscription["forecast_times"],
+        "alert_types": subscription["alert_types"],
+        "media_types": subscription["media_types"],
+        "weather_card_enabled": subscription["weather_card_enabled"],
     }
 
 
@@ -389,6 +433,30 @@ def normalize_settings(
     if len(api_key) > 512:
         raise ValidationError("中央氣象署授權碼格式過長。")
 
+    admin_notify_target = str(raw.get("admin_notify_target_umo") or "").strip()
+    if len(admin_notify_target) > 1024:
+        raise ValidationError("管理員通知目標格式過長。")
+    admin_notifications_enabled = _normalize_bool(
+        raw.get("admin_notifications_enabled", False), "管理員異常通知狀態"
+    )
+    if admin_notifications_enabled and not admin_notify_target:
+        raise ValidationError("啟用管理員異常通知前，請先選擇通知群組。")
+
+    templates_value = raw.get("subscription_templates", [])
+    if isinstance(templates_value, (str, bytes)) or not isinstance(
+        templates_value, Sequence
+    ):
+        raise ValidationError("訂閱範本必須是陣列。")
+    if len(templates_value) > 30:
+        raise ValidationError("最多可保存 30 個訂閱範本。")
+    templates = [normalize_subscription_template(item) for item in templates_value]
+    template_ids = [item["id"] for item in templates]
+    template_names = [item["name"].casefold() for item in templates]
+    if len(set(template_ids)) != len(template_ids) or len(set(template_names)) != len(
+        template_names
+    ):
+        raise ValidationError("訂閱範本的識別碼和名稱不可重複。")
+
     subscriptions_value = raw.get("subscriptions", [])
     if isinstance(subscriptions_value, (str, bytes)) or not isinstance(
         subscriptions_value, Sequence
@@ -434,6 +502,9 @@ def normalize_settings(
         "api_key": api_key,
         "poll_interval_seconds": poll_interval,
         "subscriptions": subscriptions,
+        "admin_notifications_enabled": admin_notifications_enabled,
+        "admin_notify_target_umo": admin_notify_target,
+        "subscription_templates": templates,
     }
 
 
@@ -998,6 +1069,203 @@ def format_weather_forecast(forecast: Any, *, max_periods: int = 3) -> str:
     return "\n".join(lines)
 
 
+def save_weather_card(forecasts: Sequence[Any], destination: Any) -> str:
+    """Render a readable, Traditional Chinese-first overview of city forecasts."""
+    from pathlib import Path
+
+    from PIL import Image, ImageDraw, ImageFont
+
+    city_labels = {
+        "臺北市": "TAIPEI",
+        "新北市": "NEW TAIPEI",
+        "桃園市": "TAOYUAN",
+        "臺中市": "TAICHUNG",
+        "臺南市": "TAINAN",
+        "高雄市": "KAOHSIUNG",
+        "基隆市": "KEELUNG",
+        "新竹縣": "HSINCHU CO.",
+        "新竹市": "HSINCHU CITY",
+        "苗栗縣": "MIAOLI",
+        "彰化縣": "CHANGHUA",
+        "南投縣": "NANTOU",
+        "雲林縣": "YUNLIN",
+        "嘉義縣": "CHIAYI CO.",
+        "嘉義市": "CHIAYI CITY",
+        "屏東縣": "PINGTUNG",
+        "宜蘭縣": "YILAN",
+        "花蓮縣": "HUALIEN",
+        "臺東縣": "TAITUNG",
+        "澎湖縣": "PENGHU",
+        "金門縣": "KINMEN",
+        "連江縣": "LIENCHIANG",
+    }
+    selected = list(forecasts)
+    if not selected:
+        raise ValueError("沒有可繪製的天氣預報。")
+
+    cjk_font_paths = (
+        Path(__file__).with_name("fonts") / "NotoSansCJKtc-Regular.otf",
+        Path(r"C:\Windows\Fonts\msyh.ttc"),
+        Path("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc"),
+        Path("/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc"),
+        Path("/usr/share/fonts/truetype/arphic/uming.ttc"),
+    )
+    latin_font_paths = (
+        Path(r"C:\Windows\Fonts\segoeui.ttf"),
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+    )
+    font_path = next((path for path in cjk_font_paths if path.is_file()), None)
+    if font_path is None:
+        font_path = next((path for path in latin_font_paths if path.is_file()), None)
+    has_cjk_font = font_path in cjk_font_paths
+
+    def font(size: int, *, bold: bool = False) -> Any:
+        if font_path is not None:
+            selected_path = font_path
+            if bold and has_cjk_font and Path(r"C:\Windows\Fonts\msyhbd.ttc").is_file():
+                selected_path = Path(r"C:\Windows\Fonts\msyhbd.ttc")
+            elif bold and not has_cjk_font:
+                bold_path = Path("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf")
+                if bold_path.is_file():
+                    selected_path = bold_path
+            return ImageFont.truetype(str(selected_path), size=size)
+        return ImageFont.load_default(size=size)
+
+    def short_weather(value: Any) -> str:
+        text = str(value or "").strip()
+        if has_cjk_font:
+            return text or "天氣資料未提供"
+        if any(word in text for word in ("雷", "雷雨", "雷暴")):
+            return "THUNDERSTORMS"
+        if any(word in text for word in ("雨", "陣雨")):
+            return "SHOWERS"
+        if "霧" in text:
+            return "FOG"
+        if "風" in text:
+            return "WINDY"
+        if "晴" in text:
+            return "SUNNY"
+        if "雲" in text:
+            return "CLOUDY"
+        return text[:24] if text.isascii() else "FORECAST"
+
+    width = 1120
+    outer = 32
+    header_height = 144
+    row_top = 194
+    row_height = 178
+    row_gap = 14
+    height = row_top + len(selected) * (row_height + row_gap) - row_gap + outer
+    image = Image.new("RGB", (width, height), "#eef3f1")
+    draw = ImageDraw.Draw(image)
+    draw.rounded_rectangle(
+        (outer, 22, width - outer, header_height + 22),
+        radius=24,
+        fill="#123c35",
+    )
+    logo_path = Path(__file__).with_name("logo.png")
+    if logo_path.is_file():
+        try:
+            with Image.open(logo_path) as logo_source:
+                logo = logo_source.convert("RGBA")
+                logo.thumbnail((58, 58), Image.Resampling.LANCZOS)
+                image.paste(logo, (56, 56), logo)
+        except OSError:
+            pass
+    title = "臺灣天氣預報" if has_cjk_font else "TAIWAN WEATHER"
+    subtitle = (
+        "未來 36 小時"
+        if has_cjk_font
+        else "36-HOUR OUTLOOK"
+    )
+    draw.text((150, 48), title, font=font(38, bold=True), fill="#ffffff")
+    draw.text(
+        (152, 104), subtitle, font=font(20), fill="#c8e6da"
+    )
+
+    for index, forecast in enumerate(selected):
+        y = row_top + index * (row_height + row_gap)
+        periods = list(getattr(forecast, "periods", ()) or ())[:3]
+        draw.rounded_rectangle(
+            (outer, y, width - outer, y + row_height),
+            radius=20,
+            fill="#ffffff",
+            outline="#dbe6e1",
+            width=1,
+        )
+        city = str(getattr(forecast, "city", "") or "")
+        city_label = city if has_cjk_font else city_labels.get(city, city[:16].upper())
+        city_font = font(31, bold=True)
+        while draw.textbbox((0, 0), city_label, font=city_font)[2] > 190:
+            city_font = font(max(20, city_font.size - 2), bold=True)
+            if city_font.size <= 20:
+                break
+        draw.text((58, y + 37), city_label, font=city_font, fill="#153f37")
+        draw.line((246, y + 24, 246, y + row_height - 24), fill="#e2ebe7", width=2)
+
+        for period_index in range(3):
+            x = 274 + period_index * 270
+            if period_index:
+                draw.line((x - 15, y + 26, x - 15, y + row_height - 26), fill="#edf1ef", width=1)
+            if period_index >= len(periods):
+                empty_text = "暫無資料" if has_cjk_font else "NO DATA"
+                draw.text((x, y + 56), empty_text, font=font(20), fill="#77847e")
+                continue
+            period = periods[period_index]
+            start = _value(period, "start_time", "start", default=None)
+            end = _value(period, "end_time", "end", default=None)
+            time_label = _display_forecast_range(
+                start, end, show_both_dates=True
+            )
+            draw.text((x, y + 20), time_label, font=font(15), fill="#6e7d76")
+            weather = short_weather(
+                _value(period, "weather", "description", "wx", default="")
+            )
+            draw.text((x, y + 47), weather, font=font(19, bold=True), fill="#153f37")
+            minimum = str(
+                _value(period, "min_temperature", "min_temp", default="—") or "—"
+            )
+            maximum = str(
+                _value(period, "max_temperature", "max_temp", default="—") or "—"
+            )
+            draw.text(
+                (x, y + 76),
+                f"{minimum}° － {maximum}°",
+                font=font(29, bold=True),
+                fill="#183e37",
+            )
+            raw_rain = _value(
+                period,
+                "rain_probability",
+                "precipitation_probability",
+                "pop",
+                default=None,
+            )
+            rain_text = str(raw_rain).strip().rstrip("%") if raw_rain not in (None, "") else "—"
+            rain_label = f"降雨機率 {rain_text}%" if has_cjk_font else f"RAIN {rain_text}%"
+            draw.text((x, y + 133), rain_label, font=font(15), fill="#566b63")
+            try:
+                rain_value = max(0, min(100, int(float(rain_text))))
+            except (TypeError, ValueError):
+                rain_value = 0
+            bar_left, bar_top, bar_width, bar_height = x + 130, y + 139, 105, 8
+            draw.rounded_rectangle(
+                (bar_left, bar_top, bar_left + bar_width, bar_top + bar_height),
+                radius=4,
+                fill="#e2ece8",
+            )
+            if rain_value:
+                fill_width = max(8, round(bar_width * rain_value / 100))
+                draw.rounded_rectangle(
+                    (bar_left, bar_top, bar_left + fill_width, bar_top + bar_height),
+                    radius=4,
+                    fill="#4f9f88",
+                )
+    image.save(destination, format="PNG", optimize=True)
+    return str(destination)
+
+
 def format_alert_event(event: Any) -> str:
     """Format one CWA alert as Traditional Chinese plain text.
 
@@ -1017,6 +1285,16 @@ def format_alert_event(event: Any) -> str:
     description = str(
         _value(event, "description", "summary", "content", default="") or ""
     ).strip()
+    description = re.split(
+        r"(?im)^\s*(?:[二三四五六七八九十]+[、.．]\s*)?注意\s*[（(]?警戒[）)]?\s*事項.*$",
+        description,
+        maxsplit=1,
+    )[0].strip()
+    description = re.sub(
+        r"(?:[，,、]\s*)?請(?:注意(?:防範)?|嚴加戒備|提高警覺|小心|留意|防範)[^。！？.!?]*[。！？.!?]?\s*$",
+        "",
+        description,
+    )
     if _normalized_text(description) == _normalized_text(title):
         description = ""
     if cancelled and not re.search(r"解除|取消|撤銷|終止|結束", title):
@@ -1043,28 +1321,8 @@ def format_alert_event(event: Any) -> str:
     if is_earthquake:
         lines.extend(_earthquake_details(event, description))
 
-    areas = _alert_display_areas(event)
-    if areas and (not is_earthquake or _value(event, "display_areas")):
-        lines.append(f"{'解除範圍' if cancelled else '影響區域'}：{'、'.join(areas)}")
-    if not cancelled and category in {"thunderstorm", "mountain_rain"}:
-        warning_start = _parse_datetime(
-            _value(event, "effective_at", default=None) or published
-        )
-        warning_end = _parse_datetime(_value(event, "expires_at", default=None))
-        if (
-            warning_start
-            and warning_end
-            and (timedelta(0) < warning_end - warning_start <= timedelta(hours=6))
-        ):
-            lines.append(f"警示至：{_display_time(warning_end)}")
-
     if description:
         lines.append(f"\n{description}")
-    instruction = str(_value(event, "instruction", default="") or "").strip()
-    if instruction and _normalized_text(instruction) not in _normalized_text(
-        description
-    ):
-        lines.append(f"\n官方指引：{instruction}")
     link = _clean_url(str(_value(event, "link", "url", default="") or ""))
     if link:
         lines.append(f"\n{link}")
@@ -1906,13 +2164,21 @@ def _earthquake_details(event: Any, description: str) -> list[str]:
     return ["｜".join(extra[start : start + 2]) for start in range(0, len(extra), 2)]
 
 
-def _display_forecast_range(start: Any, end: Any) -> str:
+def _display_forecast_range(
+    start: Any, end: Any, *, show_both_dates: bool = False
+) -> str:
     """Shorten dates without obscuring a date change or replacing RSS labels."""
     first, last = _parse_datetime(start), _parse_datetime(end)
     if first and last:
         first, last = _as_taipei(first), _as_taipei(last)
-        pattern = "%m/%d %H:%M" if first.year == last.year else "%Y/%m/%d %H:%M"
-        end_pattern = "%H:%M" if first.date() == last.date() else pattern
+        pattern = "%m/%d %H:%M" if show_both_dates else (
+            "%m/%d %H:%M" if first.year == last.year else "%Y/%m/%d %H:%M"
+        )
+        end_pattern = (
+            pattern
+            if show_both_dates or first.date() != last.date()
+            else "%H:%M"
+        )
         return f"{first.strftime(pattern)}－{last.strftime(end_pattern)}"
     times = [_display_time(value) for value in (start, end) if value]
     return "－".join(times) or "預報時段未提供"
