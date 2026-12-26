@@ -748,6 +748,7 @@ class APINormalizationTests(unittest.TestCase):
                 events = cwa.normalize_api_alerts(cwa.API_DATASETS[name], payload)
                 self.assertEqual(len(events), 1)
                 self.assertEqual(events[0].category, expected_category)
+                self.assertEqual(events[0].dataset_id, cwa.API_DATASETS[name])
                 self.assertTrue(events[0].title)
 
     def test_all_eight_datasets_accept_empty_results(self) -> None:

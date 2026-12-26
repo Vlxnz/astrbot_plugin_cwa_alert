@@ -865,6 +865,8 @@ class CWAAlertPlugin(star.Star):
                 unconfirmed=attachment_error == SEND_UNCONFIRMED,
                 error=attachment_error,
                 content=content,
+                source=event.source,
+                dataset_id=event.dataset_id,
             )
 
     def _alert_rule_is_current(
@@ -1022,6 +1024,17 @@ class CWAAlertPlugin(star.Star):
         retry: bool = False,
     ) -> tuple[bool, str | None]:
         key = service.delivery_key(fingerprint, target, "text")
+        previous = self._delivery_status.get(key, {})
+        cold_key = (
+            previous.get("cold_content_key")
+            if retry
+            else service.cold_warning_content_key(event)
+        )
+        if cold_key and self._cold_warning_was_delivered(target, cold_key):
+            if retry:
+                previous.pop("retry_alert", None)
+                previous["retry_closed"] = True
+            return False, SEND_SKIPPED
 
         def permits_send() -> bool:
             return self._alert_rule_is_current(
@@ -1040,6 +1053,8 @@ class CWAAlertPlugin(star.Star):
             message,
             event.title,
             kind=event.category,
+            source=event.source,
+            dataset_id=event.dataset_id,
             refresh=not retry,
             images=images,
             mixed=mixed,
@@ -1049,11 +1064,16 @@ class CWAAlertPlugin(star.Star):
         # Only the information needed to recheck age and subscription is
         # stored; the exact text to resume already lives in the delivery snapshot.
         record = self._delivery_status.get(key, {})
+        if record and cold_key:
+            record["cold_content_key"] = cold_key
+            if succeeded or error == SEND_UNCONFIRMED:
+                record["cold_delivery_at"] = datetime.now(timezone.utc).isoformat()
         if record and not succeeded and error not in {SEND_UNCONFIRMED, SEND_SKIPPED}:
             record["retry_alert"] = {
                 name: getattr(event, name)
                 for name in (
                     "source",
+                    "dataset_id",
                     "category",
                     "title",
                     "published_at",
@@ -1077,6 +1097,23 @@ class CWAAlertPlugin(star.Star):
         if record and (typhoon_key := self._typhoon_report_key(event)):
             record["typhoon_key"] = typhoon_key
         return succeeded, error
+
+    def _cold_warning_was_delivered(self, target: str, content_key: str) -> bool:
+        """Suppress only a recent repeat of the target's latest cold warning."""
+        cutoff = datetime.now(timezone.utc) - timedelta(days=1)
+        latest_time = cutoff
+        latest_key = None
+        for record in self._delivery_status.values():
+            if (
+                record.get("target_umo") == target
+                and record.get("part") == "text"
+                and record.get("status") in {"success", "unconfirmed"}
+                and (sent := self._parse_datetime(record.get("cold_delivery_at")))
+                and sent > latest_time
+            ):
+                latest_time = sent
+                latest_key = record.get("cold_content_key")
+        return latest_key == content_key
 
     @staticmethod
     def _typhoon_report_key(event: AlertEvent) -> str:
@@ -1642,6 +1679,8 @@ class CWAAlertPlugin(star.Star):
         mixed: list[tuple[bool, str | None]] | None = None,
         refresh: bool = False,
         pdf_url: str | None = None,
+        source: str | None = None,
+        dataset_id: str | None = None,
         still_subscribed: Callable[[], bool] | None = None,
     ) -> tuple[bool, str | None]:
         key = service.delivery_key(fingerprint, target_umo, "text")
@@ -1686,6 +1725,8 @@ class CWAAlertPlugin(star.Star):
                 "chunks": chunks,
                 "accepted": len(chunks) if succeeded else len(accepted),
             },
+            source=source,
+            dataset_id=dataset_id,
         )
         return succeeded, error
 

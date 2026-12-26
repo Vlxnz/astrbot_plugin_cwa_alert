@@ -384,6 +384,44 @@ class EventTests(unittest.TestCase):
         )
         self.assertFalse(set(keys[:-1]) & set(service.event_identity_keys(update)[:-1]))
 
+    def test_cold_warning_content_key_ignores_only_non_content_fields(self) -> None:
+        event = {
+            "source": "api",
+            "dataset_id": "W-C0033-004",
+            "category": "cold",
+            "title": "低溫特報",
+            "description": "26日、27日寒流影響，中部以北天氣非常寒冷。",
+            "areas": ["臺中市", "彰化縣"],
+            "published_at": "2026-12-26T04:34:38+08:00",
+            "official_id": "cold-1",
+            "official_id_kind": "api",
+        }
+        later = {
+            **event,
+            "published_at": "2026-12-26T06:53:36+08:00",
+            "official_id": "cold-2",
+            "msg_type": "update",
+            "areas": ["彰化縣", "臺中市"],
+        }
+        key = service.cold_warning_content_key(event)
+        self.assertTrue(key)
+        self.assertEqual(service.cold_warning_content_key(later), key)
+        for change in (
+            {"description": "26日、27日寒流影響，東部天氣非常寒冷。"},
+            {"areas": ["彰化縣"]},
+            {"display_areas": ["臺中市山區", "彰化縣"]},
+            {"bulletin_no": "2"},
+            {"is_cancellation": True},
+        ):
+            with self.subTest(change=change):
+                self.assertNotEqual(
+                    service.cold_warning_content_key({**later, **change}), key
+                )
+        self.assertEqual(service.cold_warning_content_key({**event, "source": "rss"}), "")
+        self.assertEqual(
+            service.cold_warning_content_key({**event, "dataset_id": "W-C0033-002"}), ""
+        )
+
     def test_generic_page_and_same_county_never_identify_unrelated_events(self) -> None:
         event = {
             "source": "api",
@@ -1010,6 +1048,7 @@ class StateTests(unittest.TestCase):
             target_umo="qq:group:123",
             part="text",
             succeeded=True,
+            source="rss",
             now=self.now,
         )
         state = service.mark_delivery_status(
@@ -1025,6 +1064,9 @@ class StateTests(unittest.TestCase):
         self.assertTrue(
             service.delivery_succeeded(state, fingerprint, "qq:group:123", "text")
         )
+        text_key = service.delivery_key(fingerprint, "qq:group:123", "text")
+        self.assertEqual(state[text_key]["source"], "rss")
+        self.assertNotIn("dataset_id", state[text_key])
         self.assertFalse(
             service.delivery_succeeded(state, fingerprint, "qq:group:123", "image")
         )

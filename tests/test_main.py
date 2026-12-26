@@ -1735,6 +1735,72 @@ class AlertReliabilityTests(unittest.IsolatedAsyncioTestCase):
             datetime.now(timezone.utc) - timedelta(seconds=65)
         ).isoformat()
 
+    async def test_delivery_detail_records_alert_source(self) -> None:
+        self.event = replace(self.event, dataset_id="W-C0033-002")
+        self.context.send_results = [False, True]
+        await self.dispatch()
+        self.assertEqual(self.record()["dataset_id"], "W-C0033-002")
+        self.make_due()
+        await self.plugin._retry_pending_alerts()
+
+        record = self.record()
+        self.assertEqual(record["status"], "success")
+        self.assertEqual(record["source"], "api")
+        summary = (await self.plugin.page_state()).body["delivery_status"][0]
+        STUB_REQUEST.payload = {"id": summary["id"]}
+        detail = (await self.plugin.page_delivery_detail()).body["record"]
+        self.assertEqual(detail["source"], "api")
+        self.assertEqual(detail["dataset_id"], "W-C0033-002")
+
+    async def test_cold_warning_republish_is_suppressed_but_content_update_sends(
+        self,
+    ) -> None:
+        self.plugin._settings["subscriptions"] = [_subscription(self.target, "cold")]
+        cold = replace(
+            _alert(category="cold", title="低溫特報"),
+            description="26日、27日寒流影響，中部以北天氣非常寒冷。",
+            dataset_id="W-C0033-004",
+            published_at="2026-12-26T04:34:38+08:00",
+            issue_at="2026-12-26T04:34:38+08:00",
+        )
+        # Two independently identified records in a single batch can render the
+        # same warning. This duplicate has a different CAP message type and ID.
+        await self.dispatch(cold, replace(cold, official_id="dup", msg_type="update"))
+        self.assertEqual(len(self.context.sent), 1)
+        await self.dispatch(
+            replace(
+                cold,
+                published_at="2026-12-26T06:53:36+08:00",
+                issue_at="2026-12-26T06:53:36+08:00",
+            )
+        )
+        self.assertEqual(len(self.context.sent), 1)
+        updated = replace(
+            cold,
+            published_at="2026-12-26T10:53:31+08:00",
+            issue_at="2026-12-26T10:53:31+08:00",
+            description="26日、27日寒流影響，中部以北、東部天氣非常寒冷。",
+        )
+        await self.dispatch(updated)
+        self.assertEqual(len(self.context.sent), 2)
+
+        await self.dispatch(
+            replace(
+                updated,
+                published_at="2026-12-26T11:00:00+08:00",
+                issue_at="2026-12-26T11:00:00+08:00",
+                is_cancellation=True,
+            )
+        )
+        await self.dispatch(
+            replace(
+                updated,
+                published_at="2026-12-26T12:00:00+08:00",
+                issue_at="2026-12-26T12:00:00+08:00",
+            )
+        )
+        self.assertEqual(len(self.context.sent), 4)
+
     async def test_disabled_during_fetch_does_not_send(self):
         async def fetch():
             self.plugin._settings["enabled"] = False

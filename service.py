@@ -931,6 +931,32 @@ def event_identity_keys(event: Any) -> tuple[str, ...]:
     return (*keys, legacy)
 
 
+def cold_warning_content_key(event: Any) -> str:
+    """Identify unchanged low-temperature warning content for delivery.
+
+    Args:
+        event: Normalized alert event.
+
+    Returns:
+        Content digest for the dedicated cold dataset, or an empty string.
+    """
+    if (
+        _event_category(event) != "cold"
+        or _value(event, "source") != "api"
+        or _value(event, "dataset_id") != "W-C0033-004"
+    ):
+        return ""
+    parts = (
+        _normalized_text(_value(event, "title")),
+        _normalized_text(_value(event, "description")),
+        _normalize_bulletin(_value(event, "bulletin_no")),
+        bool(_value(event, "is_cancellation")),
+        tuple(sorted({_normalized_text(area) for area in _event_areas(event)})),
+        tuple(sorted({_normalized_text(area) for area in _alert_display_areas(event)})),
+    )
+    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
+
+
 def subscription_accepts_event(subscription: Mapping[str, Any], event: Any) -> bool:
     """Check category and city filters for one subscription and event.
 
@@ -1644,6 +1670,8 @@ def mark_delivery_status(
     unconfirmed: bool = False,
     error: str | None = None,
     content: Mapping[str, Any] | None = None,
+    source: str | None = None,
+    dataset_id: str | None = None,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """Record one text or image delivery attempt and prune state.
@@ -1657,6 +1685,8 @@ def mark_delivery_status(
         unconfirmed: A platform call ended without a positive or negative receipt.
         error: Optional sanitized failure summary.
         content: Optional snapshot of the attempted delivery.
+        source: Optional alert source, either ``api`` or ``rss``.
+        dataset_id: Optional CWA API dataset identifier.
         now: Attempt time.
 
     Returns:
@@ -1706,6 +1736,10 @@ def mark_delivery_status(
     }
     if content is not None:
         result[key]["content"] = dict(content)
+    if source in {"api", "rss"}:
+        result[key]["source"] = source
+    if dataset_id and source == "api":
+        result[key]["dataset_id"] = str(dataset_id)[:64]
     return prune_delivery_status(result, now=now)
 
 

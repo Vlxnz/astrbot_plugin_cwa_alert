@@ -55,6 +55,8 @@ jobs:
               Path("README.md"),
               Path("__init__.py"),
               Path("cwa_client.py"),
+              Path("fonts/LICENSE"),
+              Path("fonts/NotoSansCJKtc-Regular.otf"),
               Path("logo.png"),
               Path("main.py"),
               Path("metadata.yaml"),

@@ -363,6 +363,7 @@ class AlertEvent:
     references: tuple[tuple[str, str, str], ...] = ()
     cap_sender: str = ""
     reference_only: bool = False
+    dataset_id: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -1229,6 +1230,7 @@ def normalize_api_alerts(
         events.append(
             AlertEvent(
                 source="api",
+                dataset_id=dataset_id,
                 category=category,
                 title=title,
                 description=description,

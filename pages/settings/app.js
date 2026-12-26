@@ -987,6 +987,13 @@ async function viewDelivery(record, target) {
     if (!dom.previewDialog.open || id !== state.previewId) return;
     if (!result?.record) throw new Error(result?.message || "無法讀取傳送紀錄");
     const detail = result.record;
+    const source = sourceLabel(detail.source);
+    const dataset = detail.dataset_id ? `（${detail.dataset_id}）` : "";
+    dom.previewMeta.textContent = [
+      target ? targetLabel(target) : detail.target_umo,
+      formatTime(detail.last_attempt_at),
+      `來源：${source}${dataset}`,
+    ].join(" · ");
     const snapshot = detail.content;
     dom.previewContent.replaceChildren();
     if (detail.error) {
