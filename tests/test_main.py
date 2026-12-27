@@ -1752,6 +1752,34 @@ class AlertReliabilityTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(detail["source"], "api")
         self.assertEqual(detail["dataset_id"], "W-C0033-002")
 
+    async def test_cold_warning_same_message_with_different_hidden_fields_sends_once(
+        self,
+    ) -> None:
+        self.plugin._settings["subscriptions"] = [_subscription(self.target, "cold")]
+        cold = replace(
+            _alert(category="cold", title="低溫特報"),
+            description="未來幾日寒流影響，天氣非常寒冷。",
+            dataset_id="W-C0033-004",
+            published_at="2026-12-26T04:34:38+08:00",
+            issue_at="2026-12-26T04:34:38+08:00",
+            areas=("臺北市",),
+            display_areas=("臺北市",),
+        )
+        duplicate = replace(
+            cold,
+            official_id="different-record",
+            bulletin_no="1",
+            areas=("臺北市", "新北市"),
+            display_areas=("臺北市",),
+        )
+        self.assertEqual(
+            service.format_alert_event(cold), service.format_alert_event(duplicate)
+        )
+
+        await self.dispatch(cold, duplicate)
+
+        self.assertEqual(len(self.context.sent), 1)
+
     async def test_cold_warning_republish_is_suppressed_but_content_update_sends(
         self,
     ) -> None:

@@ -946,15 +946,12 @@ def cold_warning_content_key(event: Any) -> str:
         or _value(event, "dataset_id") != "W-C0033-004"
     ):
         return ""
-    parts = (
-        _normalized_text(_value(event, "title")),
-        _normalized_text(_value(event, "description")),
-        _normalize_bulletin(_value(event, "bulletin_no")),
-        bool(_value(event, "is_cancellation")),
-        tuple(sorted({_normalized_text(area) for area in _event_areas(event)})),
-        tuple(sorted({_normalized_text(area) for area in _alert_display_areas(event)})),
+    # Deduplicate what subscribers actually see, not provider fields such as
+    # routing areas that may differ while the rendered bulletin stays identical.
+    content = re.sub(
+        r"(?m)^發布時間：.*(?:\n|$)", "", format_alert_event(event)
     )
-    return hashlib.sha256(repr(parts).encode("utf-8")).hexdigest()
+    return hashlib.sha256(_normalized_text(content).encode("utf-8")).hexdigest()
 
 
 def subscription_accepts_event(subscription: Mapping[str, Any], event: Any) -> bool:

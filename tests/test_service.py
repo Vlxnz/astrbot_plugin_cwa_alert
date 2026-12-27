@@ -384,7 +384,7 @@ class EventTests(unittest.TestCase):
         )
         self.assertFalse(set(keys[:-1]) & set(service.event_identity_keys(update)[:-1]))
 
-    def test_cold_warning_content_key_ignores_only_non_content_fields(self) -> None:
+    def test_cold_warning_content_key_tracks_rendered_content(self) -> None:
         event = {
             "source": "api",
             "dataset_id": "W-C0033-004",
@@ -408,13 +408,19 @@ class EventTests(unittest.TestCase):
         self.assertEqual(service.cold_warning_content_key(later), key)
         for change in (
             {"description": "26日、27日寒流影響，東部天氣非常寒冷。"},
-            {"areas": ["彰化縣"]},
-            {"display_areas": ["臺中市山區", "彰化縣"]},
             {"bulletin_no": "2"},
             {"is_cancellation": True},
         ):
             with self.subTest(change=change):
                 self.assertNotEqual(
+                    service.cold_warning_content_key({**later, **change}), key
+                )
+        for change in (
+            {"areas": ["彰化縣"]},
+            {"display_areas": ["臺中市山區", "彰化縣"]},
+        ):
+            with self.subTest(unchanged_render=change):
+                self.assertEqual(
                     service.cold_warning_content_key({**later, **change}), key
                 )
         self.assertEqual(service.cold_warning_content_key({**event, "source": "rss"}), "")
